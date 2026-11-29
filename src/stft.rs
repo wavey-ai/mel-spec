@@ -18,13 +18,21 @@ pub struct Spectrogram {
 }
 
 /// Short Time Fast Fourier Transform
-/// Nearly identical to whisper.cpp, pytorch, etc, but the caller might be mindful of the
-/// first and final frames:
-///   a) pass in exact fft-size sample for initial window to avoid automatic zero-padding
-///   b) be aware the final frame will be zero-padded if it is < hop size.
-///     - neither is necessary unless you are running additional analysis.
+///
+/// Uses overlap-and-save framing with a Hann window:
+/// - Pass chunks of up to `hop_size` samples to [`Self::add`]; each call shifts
+///   the internal buffer by `hop_size` and zero-pads any trailing samples if
+///   `frames.len() < hop_size`.
+/// - When `fft_size` is not an exact multiple of `hop_size`, the first emitted
+///   frame ends at the first hop boundary `>= fft_size` (offset
+///   `ceil(fft_size / hop_size) * hop_size - fft_size`). Use
+///   [`Self::compute_all_cpu`] or [`CpuMelSpectrogram`] for zero-offset batch
+///   framing starting at sample 0.
 impl Spectrogram {
     pub fn new(fft_size: usize, hop_size: usize) -> Self {
+        assert!(fft_size > 0, "fft_size must be greater than zero");
+        assert!(hop_size > 0, "hop_size must be greater than zero");
+        assert!(hop_size <= fft_size, "hop_size must be <= fft_size");
         let fft = RealFftPlanner::<f64>::new().plan_fft_forward(fft_size);
         let idx = 0;
 
@@ -106,7 +114,7 @@ impl Spectrogram {
         frames_out
     }
 
-    /// Compute a mel spectrogram using the current CPU path but in a batched API
+    /// Compute a mel spectrogram using the current CPU path in a batched API
     /// that matches the GPU backend's shape and framing semantics.
     pub fn compute_mel_spectrogram_cpu(
         samples: &[f32],
@@ -115,52 +123,175 @@ impl Spectrogram {
         n_mels: usize,
         sampling_rate: f64,
     ) -> Vec<Vec<f32>> {
-        // Same filterbank and per-frame math as `MelSpectrogram::add`, with
-        // FRAME_LANES frames projected together.
+        let frontend = CpuMelSpectrogram::new(fft_size, hop_size, sampling_rate, n_mels);
+        frontend.compute_mel_spectrogram(samples)
+    }
+}
+
+/// Reusable working buffers for [`CpuMelSpectrogram`].
+#[derive(Default)]
+pub struct CpuMelScratch {
+    fft_input: Vec<f64>,
+    spectrum: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+    power: Vec<f64>,
+    energies: Vec<f64>,
+    frame: Vec<f64>,
+}
+
+/// Reusable CPU batch mel spectrogram extractor matching the Whisper CPU path
+/// and GPU backend framing semantics, without rebuilding the FFT plan, window,
+/// or filterbank on every call.
+pub struct CpuMelSpectrogram {
+    fft: Arc<dyn RealToComplex<f64>>,
+    filters: SparseMelFilterbank,
+    window: Vec<f64>,
+    fft_size: usize,
+    hop_size: usize,
+    n_mels: usize,
+}
+
+impl CpuMelSpectrogram {
+    pub fn new(fft_size: usize, hop_size: usize, sampling_rate: f64, n_mels: usize) -> Self {
+        assert!(fft_size > 0, "fft_size must be greater than zero");
+        assert!(hop_size > 0, "hop_size must be greater than zero");
+        let fft = RealFftPlanner::<f64>::new().plan_fft_forward(fft_size);
         let filters =
             SparseMelFilterbank::from_mel(sampling_rate, fft_size, n_mels, None, None, false, true);
-        // Whisper drops the Nyquist bin, so its power stays zero.
-        let live_bins = (fft_size / 2).min(filters.fft_bins());
-        let mut power = vec![0.0; filters.fft_bins() * FRAME_LANES];
-        let mut energies = vec![0.0; n_mels * FRAME_LANES];
-        let mut frame = vec![0.0; n_mels];
-        let mut pending = 0;
-        let mut out = Vec::with_capacity(num_frames(samples.len(), fft_size, hop_size));
+        let window = hann_window(fft_size);
+        Self {
+            fft,
+            filters,
+            window,
+            fft_size,
+            hop_size,
+            n_mels,
+        }
+    }
 
-        let mut flush = |power: &[f64], pending: usize, out: &mut Vec<Vec<f32>>| {
-            filters.project_frames_f64::<FRAME_LANES>(power, &mut energies);
-            for lane in 0..pending {
-                for (value, energies) in frame.iter_mut().zip(energies.chunks_exact(FRAME_LANES)) {
-                    *value = energies[lane].max(1e-10).log10();
-                }
-                norm_mel_in_place_f64(&mut frame);
-                out.push(frame.iter().map(|v| *v as f32).collect());
-            }
-        };
+    /// Allocates reusable scratch buffers sized for this extractor.
+    pub fn scratch(&self) -> CpuMelScratch {
+        let mut scratch = CpuMelScratch::default();
+        self.fit_scratch(&mut scratch);
+        scratch
+    }
 
-        for_each_frame_spectrum(samples, fft_size, hop_size, |spectrum| {
-            for (frames, value) in power
-                .chunks_exact_mut(FRAME_LANES)
-                .zip(&spectrum[..live_bins])
-            {
-                frames[pending] = value.norm_sqr();
-            }
-            pending += 1;
-            if pending == FRAME_LANES {
-                flush(&power, pending, &mut out);
-                pending = 0;
-            }
-        });
-        if pending > 0 {
-            flush(&power, pending, &mut out);
+    fn fit_scratch(&self, scratch: &mut CpuMelScratch) {
+        scratch.fft_input.resize(self.fft_size, 0.0);
+        scratch
+            .spectrum
+            .resize(self.fft_size / 2 + 1, Complex::new(0.0, 0.0));
+        scratch
+            .fft_scratch
+            .resize(self.fft.get_scratch_len(), Complex::new(0.0, 0.0));
+        scratch
+            .power
+            .resize(self.filters.fft_bins() * FRAME_LANES, 0.0);
+        scratch.energies.resize(self.n_mels * FRAME_LANES, 0.0);
+        scratch.frame.resize(self.n_mels, 0.0);
+    }
+
+    /// Computes per-frame normalized Whisper mel spectrograms as `Vec<Vec<f32>>`,
+    /// matching [`Spectrogram::compute_mel_spectrogram_cpu`] and GPU backends.
+    pub fn compute_mel_spectrogram(&self, samples: &[f32]) -> Vec<Vec<f32>> {
+        let mut scratch = self.scratch();
+        self.compute_mel_spectrogram_with_scratch(samples, &mut scratch)
+    }
+
+    /// Computes per-frame normalized Whisper mel spectrograms reusing scratch buffers.
+    pub fn compute_mel_spectrogram_with_scratch(
+        &self,
+        samples: &[f32],
+        scratch: &mut CpuMelScratch,
+    ) -> Vec<Vec<f32>> {
+        let (flat, frames) = self.compute_mel_spectrogram_flat_with_scratch(samples, scratch);
+        if frames == 0 || self.n_mels == 0 {
+            return vec![Vec::new(); frames];
+        }
+        flat.chunks_exact(self.n_mels)
+            .map(|row| row.to_vec())
+            .collect()
+    }
+
+    /// Computes normalized Whisper mel spectrograms into a single contiguous
+    /// `[num_frames * n_mels]` buffer (frame-major), avoiding per-frame allocations.
+    pub fn compute_mel_spectrogram_flat(&self, samples: &[f32]) -> (Vec<f32>, usize) {
+        let mut scratch = self.scratch();
+        self.compute_mel_spectrogram_flat_with_scratch(samples, &mut scratch)
+    }
+
+    /// Flat variant reusing scratch buffers.
+    pub fn compute_mel_spectrogram_flat_with_scratch(
+        &self,
+        samples: &[f32],
+        scratch: &mut CpuMelScratch,
+    ) -> (Vec<f32>, usize) {
+        let frames = num_frames(samples.len(), self.fft_size, self.hop_size);
+        if frames == 0 || self.n_mels == 0 {
+            return (Vec::new(), frames);
         }
 
-        out
+        self.fit_scratch(scratch);
+        // Whisper drops the Nyquist bin, so its power stays zero.
+        let live_bins = (self.fft_size / 2).min(self.filters.fft_bins());
+        scratch.power.fill(0.0);
+        let mut out = vec![0.0_f32; frames * self.n_mels];
+
+        for group_start in (0..frames).step_by(FRAME_LANES) {
+            let group_len = FRAME_LANES.min(frames - group_start);
+            for lane in 0..group_len {
+                let start = (group_start + lane) * self.hop_size;
+                for ((input, &sample), &weight) in scratch
+                    .fft_input
+                    .iter_mut()
+                    .zip(&samples[start..start + self.fft_size])
+                    .zip(&self.window)
+                {
+                    *input = sample as f64 * weight;
+                }
+                self.fft
+                    .process_with_scratch(
+                        &mut scratch.fft_input,
+                        &mut scratch.spectrum,
+                        &mut scratch.fft_scratch,
+                    )
+                    .expect("buffers are sized for the FFT plan");
+                for (lane_power, value) in scratch
+                    .power
+                    .chunks_exact_mut(FRAME_LANES)
+                    .zip(&scratch.spectrum[..live_bins])
+                {
+                    lane_power[lane] = value.norm_sqr();
+                }
+            }
+
+            self.filters
+                .project_frames_f64::<FRAME_LANES>(&scratch.power, &mut scratch.energies);
+            for lane in 0..group_len {
+                for (value, energies) in scratch
+                    .frame
+                    .iter_mut()
+                    .zip(scratch.energies.chunks_exact(FRAME_LANES))
+                {
+                    *value = energies[lane].max(1e-10).log10();
+                }
+                norm_mel_in_place_f64(&mut scratch.frame);
+                let dst_start = (group_start + lane) * self.n_mels;
+                for (dst, &src) in out[dst_start..dst_start + self.n_mels]
+                    .iter_mut()
+                    .zip(&scratch.frame)
+                {
+                    *dst = src as f32;
+                }
+            }
+        }
+
+        (out, frames)
     }
 }
 
 fn num_frames(sample_len: usize, fft_size: usize, hop_size: usize) -> usize {
-    if sample_len < fft_size {
+    if fft_size == 0 || hop_size == 0 || sample_len < fft_size {
         0
     } else {
         (sample_len - fft_size) / hop_size + 1
@@ -213,31 +344,6 @@ pub(crate) fn hann_window(fft_size: usize) -> Vec<f64> {
     (0..fft_size)
         .map(|i| 0.5 * (1.0 - f64::cos((2.0 * PI * i as f64) / fft_size as f64)))
         .collect()
-}
-
-#[cfg(any(feature = "wgpu", feature = "cuda"))]
-pub(crate) fn frame_windows(
-    samples: &[f32],
-    fft_size: usize,
-    hop_size: usize,
-    window: &[f64],
-) -> Vec<Vec<f64>> {
-    if samples.len() < fft_size {
-        return Vec::new();
-    }
-
-    let num_frames = (samples.len() - fft_size) / hop_size + 1;
-    let mut frames = Vec::with_capacity(num_frames);
-
-    for frame_idx in 0..num_frames {
-        let start = frame_idx * hop_size;
-        let windowed = (0..fft_size)
-            .map(|i| samples[start + i] as f64 * window[i])
-            .collect();
-        frames.push(windowed);
-    }
-
-    frames
 }
 
 #[cfg(test)]

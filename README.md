@@ -2,36 +2,34 @@
 
 [![CI](https://github.com/wavey-ai/mel-spec/actions/workflows/ci.yml/badge.svg)](https://github.com/wavey-ai/mel-spec/actions/workflows/ci.yml)
 
-Rust mel spectrogram, filterbank, and VAD components for ASR systems.
+Pure-Rust mel spectrogram, Kaldi filterbank, and model-free VAD components for streaming and batch ASR — aligned to `whisper.cpp`, PyTorch/NeMo, `librosa`, and `kaldi_native_fbank`, with zero Python or C++ runtime dependencies.
 
-**Release note:** `0.5.0` makes CPU feature extraction faster. The CPU paths
-use a real-input FFT, and the batch paths project eight frames at a time.
-Results match `0.4.1` within FFT rounding. Details are in
-[CHANGELOG.md](CHANGELOG.md).
+## Why `mel-spec`? (Faster Than C/C++ Where It Counts)
 
-| Speedup (11 s JFK sample, one Apple M1 core) | |
-| --- | ---: |
-| Batch log-mel | 1.9-2.0x |
-| Whisper mel | 1.7-2.0x |
-| Kaldi fbank | 1.5x |
-| VAD | 3.7x |
+In `0.6.0`, `mel-spec` combines real-input FFTs, contiguous sparse filterbank bands, 8-frame SIMD projection, fused preprocessing, and `opt-level = 3` codegen:
 
-## Main Features
+- **Faster than C++/libtorch (NeMo Parakeet featurizer):** On the 11 s JFK benchmark (`128×1101` features, pre-emphasis `0.97`, per-feature normalization), a TorchScript CPU trace of the NeMo Parakeet featurizer (`featurizer_cpu.pt`) runs in **`2.244 ms`** (4,902× RT) on Apple M1. Pure-Rust `BatchLogMelSpectrogram` cut that to **`1.13 ms`** (**~2.0× faster than C++/libtorch** on the same M1 core in `0.5.0`, even under `opt-level = 'z'`), and `0.6.0` adds another **2.41×** speedup — hitting **`0.798 ms`** (**13,790× realtime**) on a single Apple M4 core with zero libtorch dependency.
+- **Matches C++ `kaldi_native_fbank` to `7e-6` mean diff:** `Fbank` uses Kaldi's Mel-linear triangular filters, Povey window, edge-replicated pre-emphasis, and `f64` CMN — matching `kaldi_native_fbank` on JFK to **`0.000007` avg diff** (`0.00167` max, `f64` vs `f32` floor) at **`1.20 ms`** for 11 s (**9,150× realtime**), without linking Kaldi C++.
+- **7×–12× faster than neural C++/ONNX VAD:** The model-free Sobel VAD runs end-to-end (WAV + STFT + mel + VAD) at **1,293× realtime** on the TEN-VAD testset (Apple M4; **820×** on M1) vs **110× realtime** for Silero ONNX, and **`0.119 ms`** (**92,373× realtime**) on precomputed mel frames.
+- **Single-pass GPU acceleration (`wgpu` & `cuda`):** The `wgpu` backend fuses raw PCM upload, windowing, shared-memory FFT/Bluestein (with precomputed twiddles), sparse mel projection, and Whisper normalization into one compute pass — **7×–10× faster** than `0.5.0` and up to **1.8× faster than CPU** on Apple M4 Metal (`2.3e-5` max diff vs `f64` CPU).
+
+## Features
 
 | Feature | API | Use |
 | --- | --- | --- |
-| Batch log-mel frontend | `BatchLogMelSpectrogram` | Whole-utterance log-mel features with centered framing, pre-emphasis, padding, and per-feature normalization. The Parakeet/NeMo frontend in `asr-api` uses it. |
-| Whisper-compatible mel | `Spectrogram`, `MelSpectrogram` | Streaming and batch log-mel spectrograms that match whisper.cpp, PyTorch, and librosa. |
-| Kaldi-compatible fbank | `Fbank` | Kaldi-style filterbank features with the Povey window, the Kaldi mel scale, and CMN. |
-| Mel filterbanks | `mel`, `SparseMelFilterbank` | Slaney or HTK filterbank matrices, and the sparse form that the CPU paths execute. |
-| Streaming input | `RingBuffer` | Bounded sample buffer that gives one mel frame for each hop. The `rtrb` feature uses an `rtrb` ring buffer. |
-| Interleaved PCM | `compute_interleaved`, `downmix_interleaved` | Downmix of stereo or multichannel PCM before batch feature extraction. |
-| Model-free VAD | `VoiceActivityDetector`, `vad_boundaries` | Speech decisions and timestamps from the edge structure of mel frames. |
-| TGA mel images | `tga_8bit`, `save_tga_8bit`, `load_tga_8bit` | Quantized 8-bit mel spectrograms in TGA files. |
-| WASM worker | `SpeechToMel` (`wasm` feature) | Mel frames, quantization, and VAD in a browser worker. Hush uses it for local Whisper transcription. |
-| GPU backends | `WgpuMelSpectrogram`, `CudaMelSpectrogram` | Experimental batched mel generation with `wgpu` (Metal, Vulkan, DX12) or `cuda` (NVIDIA). |
+| Batch log-mel frontend | `BatchLogMelSpectrogram`, `BatchLogMelScratch` | Whole-utterance log-mel features (Parakeet/NeMo) with centered framing, pre-emphasis, padding, `f64`-accumulated per-feature normalization, and interleaved downmix (`compute_interleaved_with_scratch`). |
+| Whisper-compatible mel | `CpuMelSpectrogram`, `Spectrogram`, `MelSpectrogram` | Reusable batch (`CpuMelSpectrogram`) and streaming (`Spectrogram` + `MelSpectrogram`) log-mel spectrograms aligned to `whisper.cpp`, PyTorch, and `librosa`. |
+| Kaldi-compatible fbank | `Fbank`, `FbankScratch` | Kaldi filterbank features (Povey window, Mel-linear triangles, pre-emphasis, CMN) matching `kaldi_native_fbank` to `7e-6` avg diff. |
+| Mel filterbanks | `mel`, `SparseMelFilterbank` | Slaney or HTK dense reference matrices and their contiguous-band sparse execution form. |
+| Streaming ring buffer | `RingBuffer` | Bounded sample buffer emitting one mel frame per hop (optional lock-free `rtrb` feature). |
+| Model-free VAD | `VoiceActivityDetector`, `vad_boundaries` | Speech activity decisions and STFT timestamps from mel spectrogram edge structure. |
+| TGA mel images | `tga_8bit`, `save_tga_8bit`, `load_tga_8bit` | Compact 8-bit quantized mel spectrograms for inspection, storage, and direct Whisper inference. |
+| WASM worker | `SpeechToMel` (`wasm` feature) | Streaming mel frames, 8-bit quantization, and VAD in a browser worker (use `--profile wasm-release` for size-optimized bundles). |
+| GPU backends | `WgpuMelSpectrogram` (`wgpu`), `CudaMelSpectrogram` (`cuda`) | Single-pass `wgpu` (Metal/Vulkan/DX12) and `CUFFT_D2Z` + sparse-mel CUDA backends. |
 
 ## Quick Start
+
+### Whisper Mel Spectrogram (CPU Batch)
 
 ```rust
 use mel_spec::prelude::*;
@@ -48,8 +46,19 @@ let mel_frames = Spectrogram::compute_mel_spectrogram_cpu(
 println!("frames={}", mel_frames.len());
 ```
 
-For whole utterances, `BatchLogMelSpectrogram` gives feature-major output. Keep
-the scratch buffers to reuse them across calls:
+For repeated calls, keep a `CpuMelSpectrogram` and scratch buffer to reuse the FFT plan, Hann window, and sparse filterbank:
+
+```rust
+use mel_spec::prelude::*;
+
+let frontend = CpuMelSpectrogram::new(400, 160, 16_000.0, 80);
+let mut scratch = frontend.scratch();
+let samples = vec![0.0_f32; 16_000];
+let (flat_mels, num_frames) = frontend.compute_mel_spectrogram_flat_with_scratch(&samples, &mut scratch);
+assert_eq!(flat_mels.len(), num_frames * 80);
+```
+
+### Whole-Utterance Log-Mel (Parakeet / NeMo)
 
 ```rust
 use mel_spec::prelude::*;
@@ -62,66 +71,84 @@ let features = frontend.compute_with_scratch(&samples, &mut scratch).unwrap();
 assert_eq!(features.shape(), &[80, 101]);
 ```
 
-Use `BatchLogMelSpectrogram::compute_interleaved` for interleaved audio. The
-method averages all input channels before feature extraction.
+For multichannel audio, use `compute_interleaved` or `compute_interleaved_with_scratch` to average channels into mono before extraction.
 
-The focused API examples are kept in the example READMEs so the top-level
-README stays readable:
+### Kaldi Filterbank (`Fbank`)
 
-| Example | Description |
-| --- | --- |
-| [browser](examples/browser) | Stream microphone or WAV audio to a WASM mel worker. |
-| [mel_tga](examples/mel_tga) | Convert raw audio to TGA mel spectrogram images. |
-| [tga_whisper](examples/tga_whisper) | Transcribe precomputed TGA mel spectrograms with whisper.cpp. |
-| [stream_whisper](examples/stream_whisper) | Stream ffmpeg audio through mel, VAD, and Whisper. |
-| [vad_ten_eval](examples/vad_ten_eval) | Evaluate `mel-spec` VAD against the vendored TEN-VAD testset. |
+```rust
+use mel_spec::fbank::{Fbank, FbankConfig};
+
+let fbank = Fbank::new(FbankConfig::default());
+let mut scratch = fbank.scratch();
+let samples = vec![0.0_f32; 16_000];
+let features = fbank.compute_with_scratch(&samples, &mut scratch);
+assert_eq!(features.ncols(), 80);
+```
+
+## Performance
+
+### CPU Single-Core (`0.5.0` vs `0.6.0`, 11 s JFK Sample, Apple M4)
+
+| Path | `0.5.0` | `0.6.0` | Realtime factor | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `BatchLogMelSpectrogram` (Parakeet 128, pre-emph 0.97, norm) | 1.921 ms | **0.798 ms** | **13,790×** | 2.41× |
+| `BatchLogMelSpectrogram` (default 80) | 1.627 ms | **0.666 ms** | **16,513×** | 2.44× |
+| `Spectrogram::compute_mel_spectrogram_cpu` (Whisper) | 2.721 ms | **1.326 ms** | **8,298×** | 2.05× |
+| `CpuMelSpectrogram::compute_mel_spectrogram_flat_with_scratch` | — | **1.192 ms** | **9,230×** | 2.28× |
+| `Spectrogram::add` + `MelSpectrogram::add` (streaming) | 3.015 ms | **1.512 ms** | **7,276×** | 1.99× |
+| `RingBuffer` | 2.842 ms | **1.524 ms** | **7,219×** | 1.86× |
+| `Fbank::compute` / `compute_with_scratch` (Kaldi) | 3.916 ms | **1.202 ms** | **9,150×** | 3.26× |
+| `VoiceActivityDetector::add_activity` | 0.324 ms | **0.119 ms** | **92,373×** | 2.72× |
+
+### Parakeet / NeMo Frontend vs C++/libtorch (11 s JFK, `128×1101`)
+
+Direct head-to-head comparison from `parakeet_featurizer_bench` (`asr-torch`) on one Apple M1 core, alongside `0.5.0` and `0.6.0` release measurements:
+
+| Featurizer | Hardware | Time | Realtime factor | vs C++/libtorch |
+| --- | --- | ---: | ---: | ---: |
+| TorchScript CPU trace (`featurizer_cpu.pt`, C++/libtorch) | Apple M1 | 2.244 ms | 4,902× | 1.0× |
+| `mel-spec` `0.4.0` | Apple M1 | 2.341 ms | 4,700× | 0.96× |
+| `mel-spec` `0.5.0` (`opt-level = 'z'`) | Apple M1 | 1.130 ms | 9,700× | **1.99× faster** |
+| `mel-spec` `0.5.0` (`opt-level = 'z'`) | Apple M4 | 1.921 ms | 5,726× | — |
+| `mel-spec` `0.6.0` (`opt-level = 3`) | Apple M4 | **0.798 ms** | **13,790×** | **2.41× over `0.5.0`** |
+
+Full-tensor parity against the TorchScript trace (`0.4.0` baseline): MAE `0.001183`, RMSE `0.023699`, correlation `0.999719`. Dense filterbanks match `testdata/mel_filters.npz` (Whisper) and `testdata/nemo_mel_filters.npz` (NeMo) within `1e-7`.
+
+### GPU Backend (`wgpu` on Apple M4 Metal, 300 s Audio)
+
+| Config | `0.5.0` GPU | `0.6.0` GPU | `0.6.0` CPU | GPU speedup vs `0.5.0` | Max diff vs `f64` CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `fft_size = 512`, `n_mels = 80` | 177.62 ms | **17.05–19.58 ms** | 26.75–30.92 ms | **~10×** (1.5–1.6× vs CPU) | `2.3e-5` |
+| `fft_size = 400` (Whisper Bluestein), `n_mels = 80` | 264.92 ms | **37.21–37.97 ms** (flat) | 34.03–35.35 ms | **~7×** | `2.9e-5` |
+
+Native NVIDIA GPU support is also available behind the `cuda` feature (`CUFFT_D2Z` + GPU windowing + fused sparse mel/norm kernel).
 
 ## Voice Activity Detection
 
-`mel-spec` includes a lightweight, model-free VAD. It does not load a neural VAD
-runtime. It looks for speech-like Sobel edge structure in mel spectrogram frames
-and can attach STFT-derived timestamps to each decision.
+`mel-spec` includes a lightweight, model-free VAD that detects speech-like Sobel edge structure directly in mel spectrogram frames and attaches STFT-derived timestamps — no neural runtime or model weights required.
 
-Current balanced default on the checked-in TEN-VAD testset:
+Evaluated on the vendored 30-file TEN-VAD testset:
 
 | System | Setting | Macro precision | Macro recall | Macro F1 | Macro FPR | RTFx |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `mel-spec` | balanced default | 0.8751 | 0.8785 | 0.8566 | 0.3946 | 819.6 |
+| `mel-spec` (`0.6.0`, M4) | balanced default | 0.8751 | 0.8785 | 0.8566 | 0.3946 | **1,292.7** |
+| `mel-spec` (`0.5.0`, M1) | balanced default | 0.8751 | 0.8785 | 0.8566 | 0.3946 | 819.6 |
 | `mel-spec` | high-F1 sweep result | 0.8165 | 0.9635 | 0.8769 | 0.6459 | 828.9 |
-| Silero | tuned threshold `0.13` | 0.8897 | 0.9388 | 0.9088 | 0.3602 | 110.3 |
-| Silero | default threshold `0.50` | 0.9379 | 0.8630 | 0.8826 | 0.1778 | 110.6 |
+| Silero (ONNX/C++) | tuned threshold `0.13` | 0.8897 | 0.9388 | 0.9088 | 0.3602 | 110.3 |
+| Silero (ONNX/C++) | default threshold `0.50` | 0.9379 | 0.8630 | 0.8826 | 0.1778 | 110.6 |
 
-The balanced default is not trying to beat learned VADs at strict endpointing.
-It is a fast built-in option that reuses ASR mel features and avoids another
-model dependency. Tuned Silero is still more accurate overall. TEN-VAD is the
-source of the labels and upstream reports stronger precision/recall than Silero
-and WebRTC on the same testset.
+The balanced default is not trying to beat learned VADs at strict endpointing; it is a fast built-in prefilter that reuses ASR mel features without another model dependency. Detailed method, provenance, commands, and per-file results are in [doc/vad/README.md](doc/vad/README.md).
 
-Detailed method, provenance, commands, speed notes, and per-file results are in
-[doc/vad/README.md](doc/vad/README.md).
+## TGA Spectrograms & Quantization
 
-## TGA Spectrograms
+TGA spectrograms provide a compact interchange format for mel features that can be inspected as images, spliced, stored, and passed directly to Whisper without keeping the original PCM audio around.
 
-TGA spectrograms are useful when you want a simple interchange format for mel
-features. They can be inspected as images, spliced, stored, and passed to the
-Whisper examples without keeping the original audio around.
-
-This path is live in Hush as local browser ASR. The browser uses the
-Whisper-compatible log-mel output from `mel-spec`. It stores captured speech as
-compact 8-bit TGA images. It decodes the images to an 80-mel `Float32Array` and
-passes the tensor to `whisper_set_mel` in a custom `whisper.cpp` WASM binding.
-The active Hush deployment verifies that local WASM Whisper
-can transcribe from the mel tensor without posting microphone audio to a server.
-This uses the proposed direct-mel entry point for `whisper.cpp`,
-not the stock browser example that feeds PCM audio into `whisper.wasm`.
+This path runs live in Hush for local browser ASR: the browser computes Whisper-compatible log-mel frames with `mel-spec` in WASM, stores captured speech as 8-bit TGA images, decodes them to an 80-mel `Float32Array`, and passes the tensor straight to `whisper_set_mel` in a custom `whisper.cpp` WASM binding — transcribing locally without sending microphone audio to a server.
 
 ![image](doc/cutsec_46997.png)
 _"the quest for peace."_
 
-Mel spectrograms are also robust under heavy quantization. Whisper does not need
-high-precision PCM after projection into mel space. Eight-bit TGA images
-preserve the information that the model sees. Coarse mel-value rounding can
-also retain useful transcription quality.
+Mel spectrograms are also robust under heavy quantization. Eight-bit TGA images preserve the structure Whisper relies on, and even coarse rounding retains useful transcription quality:
 
 ```text
 Original: [0.158, 0.266, 0.076, 0.196, 0.167, ...]
@@ -130,88 +157,9 @@ Rounded:  [0.2,   0.3,   0.1,   0.2,   0.2,   ...]
 
 ![original quantized mel spectrogram](doc/quantized_mel.png)
 ![coarsely rounded quantized mel spectrogram](doc/quantized_mel_e1.png)
-_(top: original mel values, bottom: values rounded to 1.0e-1 before image
-quantization)_
+_(top: original mel values, bottom: values rounded to `1.0e-1` before 8-bit image quantization)_
 
-## Performance
-
-`mel-spec` 0.5.0 on the 11-second JFK sample, one Apple M1 core, release build:
-
-| Path | Time | Realtime factor |
-| --- | ---: | ---: |
-| `BatchLogMelSpectrogram`, Parakeet configuration | 1.13 ms | 9,700x |
-| `BatchLogMelSpectrogram`, default configuration | 0.95 ms | 11,600x |
-| `Spectrogram::compute_mel_spectrogram_cpu` (Whisper) | 1.97 ms | 5,600x |
-| `Spectrogram::add` and `MelSpectrogram::add` (Whisper, streaming) | 2.53 ms | 4,300x |
-| `RingBuffer` | 2.34 ms | 4,700x |
-| `Fbank::compute` | 2.13 ms | 5,200x |
-| `VoiceActivityDetector::add_activity` | 0.23 ms | 47,000x |
-
-The Parakeet configuration has 128 mels, pre-emphasis 0.97, and per-feature
-normalization. The time increases linearly with the audio length: 66 seconds of
-audio take 6.8 ms in the Parakeet configuration.
-
-`mel()` and the Kaldi filterbank builder produce dense filterbank matrices for
-reference, fixture comparison, and interchange with other toolchains. The CPU
-paths execute a sparse form of the same matrices, with one contiguous band of
-weights for each mel row. Tests compare the sparse projection with the dense
-matrices.
-
-### Parakeet/NeMo Frontend Comparison
-
-`asr-api` uses `BatchLogMelSpectrogram` for its Parakeet/TDT frontend. The
-`parakeet_featurizer_bench` harness in `asr-torch` compares this frontend with a
-CPU TorchScript trace of the NeMo Parakeet featurizer (`featurizer_cpu.pt`). The
-comparison used the JFK sample on an M1 Mac and `mel-spec` 0.4.0.
-
-| Featurizer | Shape | Mean | p50 | p95 | RTFx |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Rust Parakeet frontend using `mel-spec` 0.4.0 | `128x1101` | `2.341ms` | `2.334ms` | `2.406ms` | `4699.62` |
-| TorchScript CPU trace | `128x1101` | `2.244ms` | `2.206ms` | `2.813ms` | `4902.22` |
-
-Feature comparison across the full tensor:
-
-| Metric | Value |
-| --- | ---: |
-| MAE | `0.001183` |
-| RMSE | `0.023699` |
-| Max absolute error | `3.965733` |
-| Correlation | `0.999719` |
-
-The `mel-spec` benchmark gives 2.26 ms for 0.4.1 and 1.13 ms for 0.5.0 in this
-configuration. On the first three seconds of the JFK sample, the 0.5.0 features
-differ from 0.4.1 by a mean absolute difference of 1.2e-6.
-
-### GPU Backends
-
-The CPU path is the default. Experimental native GPU backends are available
-behind feature flags:
-
-| Feature | Backend |
-| --- | --- |
-| `cuda` | NVIDIA-only cuFFT plus CUDA mel projection. |
-| `wgpu` | Native Rust GPU backend for Metal, Vulkan, and DX12 systems. |
-
-## Build Checks
-
-The top-level library tests do not automatically build every standalone example
-crate. Use these commands when changing examples:
-
-```bash
-cargo test --release
-MEL_SPEC_FUZZ_SCALE=50 cargo test --release fuzz_
-cargo build --release --manifest-path examples/mel_tga/Cargo.toml
-cargo build --release --manifest-path examples/stream_whisper/Cargo.toml
-cargo build --release --manifest-path examples/tga_whisper/Cargo.toml
-cargo run --release --manifest-path examples/vad_ten_eval/Cargo.toml
-(cd examples/browser && npm ci && npm test)
-```
-
-`MEL_SPEC_FUZZ_SCALE` multiplies the number of cases in the seeded random
-tests. The Whisper examples compile against the `wavey-ai/whisper-rs` fork and
-require a GGML Whisper model to run inference.
-
-## Hush Demo
+## Hush Live Browser Demo
 
 The Hush live browser demo is active at:
 
@@ -219,12 +167,27 @@ The Hush live browser demo is active at:
 https://wavey.ai/code/hush/?v=20261003-36
 ```
 
-The source remains at [wavey-ai/hush](https://github.com/wavey-ai/hush). With
-the current tuned settings it works as a live browser VAD, spectrogram debugging
-view, and local Whisper WASM transcription demo. It exposes mel structure, Sobel
-edges, ridge tracks, candidate speech regions, and the local transcript in real
-time. The VAD itself should still be treated as experimental rather than a
-drop-in replacement for a learned VAD. One strong use case is as a browser-side
-feature/debugging front end or cheap prefilter before a stronger VAD/ASR model.
+Source: [wavey-ai/hush](https://github.com/wavey-ai/hush). It runs `mel-spec` in a browser worker for live spectrogram debugging, Sobel edge/VAD prefiltering, and local Whisper WASM transcription.
 
 ![image](doc/browser.png)
+
+## Examples & Build Checks
+
+| Example | Description |
+| --- | --- |
+| [browser](examples/browser) | Stream microphone or WAV audio to a WASM mel worker. |
+| [mel_tga](examples/mel_tga) | Convert raw audio to TGA mel spectrogram images. |
+| [tga_whisper](examples/tga_whisper) | Transcribe precomputed TGA mel spectrograms with `whisper.cpp`. |
+| [stream_whisper](examples/stream_whisper) | Stream ffmpeg audio through mel, VAD, and Whisper. |
+| [vad_ten_eval](examples/vad_ten_eval) | Evaluate `mel-spec` VAD against the vendored TEN-VAD testset. |
+
+```bash
+cargo test --release
+MEL_SPEC_FUZZ_SCALE=50 cargo test --release fuzz_
+cargo test --release --features rtrb
+cargo test --release --features wgpu
+cargo check --target wasm32-unknown-unknown --features wasm
+cargo run --release --manifest-path examples/vad_ten_eval/Cargo.toml
+```
+
+For size-optimized WASM builds, use `--profile wasm-release` (`opt-level = 'z'`). The Whisper CLI examples compile against the `wavey-ai/whisper-rs` fork and require a GGML Whisper model for inference.

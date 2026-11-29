@@ -13,6 +13,7 @@ pub struct SpeechToMel {
     mel_vad: SparseMelFilterbank,
     power: Vec<f64>,
     frame: Vec<f64>,
+    frame_f32: Vec<f32>,
     frame_vad: Vec<f64>,
     fft: Spectrogram,
     vad: VoiceActivityDetector,
@@ -20,6 +21,7 @@ pub struct SpeechToMel {
     hop_size: usize,
     sampling_rate: f64,
     accumulated_samples: Vec<f32>,
+    read_offset: usize,
     idx: usize,
 }
 
@@ -77,10 +79,11 @@ impl SpeechToMel {
     ) -> Self {
         let mel =
             SparseMelFilterbank::from_mel(sampling_rate, fft_size, n_mels, None, None, false, true);
+        let vad_mels = (n_mels / 4).max(1);
         let mel_vad = SparseMelFilterbank::from_mel(
             sampling_rate,
             fft_size,
-            n_mels / 4,
+            vad_mels,
             None,
             None,
             false,
@@ -90,8 +93,10 @@ impl SpeechToMel {
         let vad = VoiceActivityDetector::new(&settings);
         Self {
             accumulated_samples: Vec::new(),
+            read_offset: 0,
             power: vec![0.0; mel.fft_bins()],
             frame: vec![0.0; mel.n_mels()],
+            frame_f32: vec![0.0; mel.n_mels()],
             frame_vad: vec![0.0; mel_vad.n_mels()],
             mel,
             mel_vad,
@@ -115,8 +120,8 @@ impl SpeechToMel {
         let result = Object::new();
         Reflect::set(&result, &JsValue::from_str("ok"), &JsValue::from(false)).unwrap();
         self.accumulated_samples.extend_from_slice(&data);
-        if self.accumulated_samples.len() >= self.hop_size {
-            let samples = &self.accumulated_samples[..self.hop_size];
+        if self.accumulated_samples.len() - self.read_offset >= self.hop_size {
+            let samples = &self.accumulated_samples[self.read_offset..self.read_offset + self.hop_size];
 
             Reflect::set(
                 &result,
@@ -128,8 +133,10 @@ impl SpeechToMel {
             if let Some(spectrum) = self.fft.add_half(samples) {
                 whisper_power_spectrum(spectrum, self.fft_size / 2, &mut self.power);
                 self.mel.project_log10_f64(&self.power, &mut self.frame);
-                let frame = self.frame.iter().map(|v| *v as f32).collect::<Vec<_>>();
-                let (quant_frame, range) = quantize(&frame);
+                for (dst, &src) in self.frame_f32.iter_mut().zip(&self.frame) {
+                    *dst = src as f32;
+                }
+                let (quant_frame, range) = quantize(&self.frame_f32);
                 let frame_array = Uint8Array::from(&quant_frame[..]);
                 let frame_clamped_array = Uint8ClampedArray::new(&frame_array.buffer());
                 Reflect::set(&result, &JsValue::from_str("frame"), &frame_clamped_array).unwrap();
@@ -162,7 +169,16 @@ impl SpeechToMel {
                     }
                 }
             }
-            self.accumulated_samples.drain(..self.hop_size);
+            self.read_offset += self.hop_size;
+            if self.read_offset == self.accumulated_samples.len() {
+                self.accumulated_samples.clear();
+                self.read_offset = 0;
+            } else if self.read_offset >= self.accumulated_samples.len() / 2
+                && self.read_offset >= self.hop_size * 8
+            {
+                self.accumulated_samples.drain(..self.read_offset);
+                self.read_offset = 0;
+            }
             self.idx = self.idx.wrapping_add(1);
         }
 

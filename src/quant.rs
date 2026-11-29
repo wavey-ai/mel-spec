@@ -13,10 +13,20 @@ pub struct QuantizationRange {
 ///
 /// The min/max range used in quantization is stored in the header.
 pub fn save_tga_8bit(data: &[f32], n_mels: usize, path: &str) -> io::Result<()> {
-    let width = (data.len() / n_mels) as u16;
+    assert!(n_mels > 0, "n_mels must be greater than zero");
+    assert_eq!(
+        data.len() % n_mels,
+        0,
+        "data length must be divisible by n_mels"
+    );
+    let width = data.len() / n_mels;
     assert!(
-        width < u16::MAX,
+        width < u16::MAX as usize,
         "width greater than TARGA max, use [`tga_8bit`]"
+    );
+    assert!(
+        n_mels <= u16::MAX as usize,
+        "n_mels greater than TARGA max"
     );
 
     let data = tga_8bit_data(data, n_mels);
@@ -36,28 +46,41 @@ pub fn tga_8bit(data: &[f32], n_mels: usize) -> Vec<Vec<u8>> {
 }
 
 pub fn tga_8bit_data(data: &[f32], n_mels: usize) -> Vec<u8> {
+    assert!(n_mels > 0, "n_mels must be greater than zero");
+    assert_eq!(
+        data.len() % n_mels,
+        0,
+        "data length must be divisible by n_mels"
+    );
+    let width = data.len() / n_mels;
+    assert!(
+        width <= u16::MAX as usize,
+        "width greater than TARGA max, use [`tga_8bit`]"
+    );
+    assert!(
+        n_mels <= u16::MAX as usize,
+        "n_mels greater than TARGA max"
+    );
+
     // Quantize the floating-point data to 8-bit grayscale
     let (tga_data, range) = quantize(data);
 
-    let width = (data.len() / n_mels) as u16;
+    let width = width as u16;
     let height = n_mels as u16;
 
-    // Combine the TGA header and image data
-    let mut tga_header = Vec::with_capacity(18);
-    tga_header.push(8u8); // ID len
-    tga_header.push(0u8); // color map type (unused)
-    tga_header.push(3u8); // Uncompressed, black and white images.
-    tga_header.extend_from_slice(&[0u8; 5]); // color map spec (unused)
-    tga_header.extend_from_slice(&[0u8; 4]); // X and Y Origin (unused)
-    tga_header.extend_from_slice(&width.to_le_bytes()); // Image Width (little-endian)
-    tga_header.extend_from_slice(&height.to_le_bytes()); // Image Height (little-endian)
-    tga_header.push(8u8); // Bits per Pixel (8 bits)
-    tga_header.push(0u8);
-    tga_header.extend_from_slice(&range.min.to_le_bytes());
-    tga_header.extend_from_slice(&range.max.to_le_bytes());
-
-    let mut tga_image = Vec::with_capacity(tga_header.len() + tga_data.len());
-    tga_image.extend_from_slice(&tga_header);
+    // Combine the TGA header (18 bytes) + 8-byte image ID (min/max f32) and image data
+    let mut tga_image = Vec::with_capacity(26 + tga_data.len());
+    tga_image.push(8u8); // ID len
+    tga_image.push(0u8); // color map type (unused)
+    tga_image.push(3u8); // Uncompressed, black and white images.
+    tga_image.extend_from_slice(&[0u8; 5]); // color map spec (unused)
+    tga_image.extend_from_slice(&[0u8; 4]); // X and Y Origin (unused)
+    tga_image.extend_from_slice(&width.to_le_bytes()); // Image Width (little-endian)
+    tga_image.extend_from_slice(&height.to_le_bytes()); // Image Height (little-endian)
+    tga_image.push(8u8); // Bits per Pixel (8 bits)
+    tga_image.push(0u8);
+    tga_image.extend_from_slice(&range.min.to_le_bytes());
+    tga_image.extend_from_slice(&range.max.to_le_bytes());
     tga_image.extend_from_slice(&tga_data);
 
     tga_image
@@ -102,13 +125,14 @@ pub fn chunk_frames_into_strides(
     n_mels: usize,
     stride_size: usize,
 ) -> Vec<Vec<f32>> {
+    assert!(n_mels > 0, "n_mels must be greater than zero");
+    assert!(stride_size > 0, "stride_size must be greater than zero");
     let width = frames.len() / n_mels;
+    let height = n_mels;
 
-    if stride_size == width {
+    if width <= stride_size && height <= stride_size {
         return vec![frames];
     }
-
-    let height = n_mels;
 
     // Create a 2D ndarray from the image data
     let ndarray_image = Array2::from_shape_vec((height, width), frames).unwrap();
@@ -138,10 +162,25 @@ pub fn chunk_frames_into_strides(
 /// Quantize an interleaved spectrogram, returning u8 bytes suitable for
 /// grayscale.
 pub fn quantize(frame: &[f32]) -> (Vec<u8>, QuantizationRange) {
-    let mut result: Vec<u8> = Vec::with_capacity(frame.len());
+    if frame.is_empty() {
+        return (
+            Vec::new(),
+            QuantizationRange {
+                min: 0.0,
+                max: 0.0,
+            },
+        );
+    }
+
     let min = frame.iter().copied().fold(f32::INFINITY, f32::min);
     let max = frame.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let scale = 255.0 / (max - min);
+    let span = max - min;
+    if !span.is_finite() || span == 0.0 {
+        return (vec![0u8; frame.len()], QuantizationRange { min, max });
+    }
+
+    let mut result: Vec<u8> = Vec::with_capacity(frame.len());
+    let scale = 255.0 / span;
 
     for &value in frame {
         let scaled_value = ((value - min) * scale).round().clamp(0.0, 255.0);
@@ -171,4 +210,39 @@ pub fn to_array2(frames: &[f32], n_mels: usize) -> Array2<f64> {
         frames.iter().map(|v| *v as f64).collect::<Vec<_>>(),
     )
     .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantize_handles_constant_and_empty_slices() {
+        let (q_empty, r_empty) = quantize(&[]);
+        assert!(q_empty.is_empty());
+        assert_eq!(r_empty.min, 0.0);
+        assert_eq!(r_empty.max, 0.0);
+
+        let (q_const, r_const) = quantize(&[-10.0; 16]);
+        assert_eq!(q_const, vec![0u8; 16]);
+        assert_eq!(r_const.min, -10.0);
+        assert_eq!(r_const.max, -10.0);
+        assert_eq!(dequantize(&q_const, &r_const), vec![-10.0; 16]);
+    }
+
+    #[test]
+    fn tga_round_trip_small_and_constant() {
+        let data = vec![-1.5_f32; 80 * 4];
+        let chunks = tga_8bit(&data, 80);
+        assert_eq!(chunks.len(), 1);
+        let parsed = parse_tga_8bit(&chunks[0]).unwrap();
+        assert_eq!(parsed, data);
+    }
+
+    #[test]
+    #[should_panic(expected = "width greater than TARGA max")]
+    fn save_tga_8bit_rejects_width_wrapping_u16() {
+        let data = vec![0.0_f32; (u16::MAX as usize) + 1];
+        let _ = save_tga_8bit(&data, 1, "/tmp/should_not_be_created.tga");
+    }
 }

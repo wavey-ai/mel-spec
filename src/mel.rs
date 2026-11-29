@@ -185,6 +185,24 @@ impl SparseMelFilterbank {
         &self.rows[mel_idx]
     }
 
+    #[cfg(any(feature = "wgpu", feature = "cuda"))]
+    pub(crate) fn gpu_bands(&self) -> Vec<(u32, u32, u32)> {
+        self.bands
+            .iter()
+            .map(|band| (band.start_bin as u32, band.offset as u32, band.len as u32))
+            .collect()
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn band_weights_f32(&self) -> &[f32] {
+        &self.band_weights_f32
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn band_weights_f64(&self) -> &[f64] {
+        &self.band_weights_f64
+    }
+
     pub fn project_power_f64(&self, power: &[f64], output: &mut [f64]) {
         assert_eq!(
             power.len(),
@@ -384,6 +402,7 @@ pub struct BatchLogMelSpectrogram {
     filters: SparseMelFilterbank,
     fft: Arc<dyn RealToComplex<f32>>,
     window: Vec<f32>,
+    win_offset: usize,
     fft_bins: usize,
 }
 
@@ -411,6 +430,7 @@ impl BatchLogMelSpectrogram {
             ));
         }
 
+        let win_offset = (config.n_fft - config.win_length) / 2;
         let window = centered_hann_window_f32(config.n_fft, config.win_length);
 
         Ok(Self {
@@ -418,6 +438,7 @@ impl BatchLogMelSpectrogram {
             filters,
             fft,
             window,
+            win_offset,
             fft_bins,
         })
     }
@@ -464,8 +485,22 @@ impl BatchLogMelSpectrogram {
         samples: &[f32],
         channels: usize,
     ) -> Result<Array2<f32>, BatchLogMelError> {
-        let mono = downmix_interleaved(samples, channels)?;
-        self.compute(&mono)
+        let mut scratch = self.scratch();
+        self.compute_interleaved_with_scratch(samples, channels, &mut scratch)
+    }
+
+    /// Downmix interleaved PCM to mono using reusable scratch buffers.
+    pub fn compute_interleaved_with_scratch(
+        &self,
+        samples: &[f32],
+        channels: usize,
+        scratch: &mut BatchLogMelScratch,
+    ) -> Result<Array2<f32>, BatchLogMelError> {
+        let output = self.compute_flat_interleaved_with_scratch(samples, channels, scratch)?;
+        Ok(Array2::from_shape_vec(
+            (output.rows, output.cols),
+            output.data,
+        )?)
     }
 
     pub fn compute_flat(&self, samples: &[f32]) -> Result<BatchLogMelOutput, BatchLogMelError> {
@@ -479,8 +514,25 @@ impl BatchLogMelSpectrogram {
         samples: &[f32],
         channels: usize,
     ) -> Result<BatchLogMelOutput, BatchLogMelError> {
-        let mono = downmix_interleaved(samples, channels)?;
-        self.compute_flat(&mono)
+        let mut scratch = self.scratch();
+        self.compute_flat_interleaved_with_scratch(samples, channels, &mut scratch)
+    }
+
+    /// Downmix interleaved PCM to mono into reusable scratch buffers before flat feature extraction.
+    pub fn compute_flat_interleaved_with_scratch(
+        &self,
+        samples: &[f32],
+        channels: usize,
+        scratch: &mut BatchLogMelScratch,
+    ) -> Result<BatchLogMelOutput, BatchLogMelError> {
+        if channels == 1 {
+            return self.compute_flat_with_scratch(samples, scratch);
+        }
+        downmix_interleaved_into(samples, channels, &mut scratch.mono)?;
+        let mono = std::mem::take(&mut scratch.mono);
+        let result = self.compute_flat_with_scratch(&mono, scratch);
+        scratch.mono = mono;
+        result
     }
 
     pub fn compute_with_scratch(
@@ -540,13 +592,25 @@ impl BatchLogMelSpectrogram {
                 scratch.power.fill(0.0);
             }
 
+            let win_start = self.win_offset;
+            let win_end = win_start + self.config.win_length;
+            let active_window = &self.window[win_start..win_end];
+
             for lane in 0..group_len {
                 let start = (group_start + lane) * self.config.hop_length;
-                let frame = &scratch.padded[start..start + self.config.n_fft];
-                for ((input, sample), weight) in
-                    scratch.fft_input.iter_mut().zip(frame).zip(&self.window)
+                let frame = &scratch.padded[start + win_start..start + win_end];
+                if win_start > 0 {
+                    scratch.fft_input[..win_start].fill(0.0);
+                }
+                for ((input, &sample), &weight) in scratch.fft_input[win_start..win_end]
+                    .iter_mut()
+                    .zip(frame)
+                    .zip(active_window)
                 {
                     *input = sample * weight;
+                }
+                if win_end < self.config.n_fft {
+                    scratch.fft_input[win_end..].fill(0.0);
                 }
 
                 self.fft
@@ -578,7 +642,7 @@ impl BatchLogMelSpectrogram {
                 let row = &mut features[row_start..row_start + group_len];
                 for (feature, energy) in row.iter_mut().zip(energies) {
                     let value = (energy + self.config.log_zero_guard).ln();
-                    *sum += value;
+                    *sum += value as f64;
                     *feature = value;
                 }
             }
@@ -617,17 +681,24 @@ pub(crate) const FRAME_LANES: usize = 8;
 
 #[derive(Default)]
 pub struct BatchLogMelScratch {
+    mono: Vec<f32>,
     padded: Vec<f32>,
     fft_input: Vec<f32>,
     fft_output: Vec<Complex32>,
     fft_scratch: Vec<Complex32>,
     power: Vec<f32>,
     mel_energy: Vec<f32>,
-    mel_sums: Vec<f32>,
+    mel_sums: Vec<f64>,
 }
 
 #[cfg(feature = "ort-tensor")]
 pub fn mel_tensor(frames: &[f32], n_mels: usize) -> (Tensor<f32>, Tensor<i64>) {
+    assert!(n_mels > 0, "n_mels must be greater than zero");
+    assert_eq!(
+        frames.len() % n_mels,
+        0,
+        "frames length must be divisible by n_mels"
+    );
     let num_frames = frames.len() / n_mels;
 
     // (1) audio tensor: shape [1, n_mels, num_frames]
@@ -644,15 +715,25 @@ pub fn mel_tensor(frames: &[f32], n_mels: usize) -> (Tensor<f32>, Tensor<i64>) {
 /// The normalised `Array2` output must be processed with [`interleave_frames`]
 /// before sending to whisper.cpp
 pub fn log_mel_spectrogram(stft: &Array1<Complex<f64>>, mel_filters: &Array2<f64>) -> Array2<f64> {
-    let filters = SparseMelFilterbank::from_dense(mel_filters);
-    let mut power = vec![0.0; filters.fft_bins()];
+    let fft_bins = mel_filters.ncols();
+    let n_mels = mel_filters.nrows();
+    let mut power = vec![0.0; fft_bins];
     match stft.as_slice() {
         Some(spectrum) => whisper_power_spectrum(spectrum, spectrum.len() / 2, &mut power),
         None => whisper_power_spectrum(&stft.to_vec(), stft.len() / 2, &mut power),
     }
-    let mut out = vec![0.0; filters.n_mels()];
-    filters.project_log10_f64(&power, &mut out);
-    Array2::from_shape_vec((filters.n_mels(), 1), out).unwrap()
+    let mut out = Vec::with_capacity(n_mels);
+    for row in mel_filters.rows() {
+        let energy = match row.as_slice() {
+            Some(weights) => band_dot(weights, &power),
+            None => row
+                .iter()
+                .zip(&power)
+                .fold(0.0, |acc, (&w, &p)| acc + w * p),
+        };
+        out.push(energy.max(1e-10).log10());
+    }
+    Array2::from_shape_vec((n_mels, 1), out).unwrap()
 }
 
 /// Normalisation based on max value in the sample window.
@@ -663,9 +744,7 @@ pub fn log_mel_spectrogram(stft: &Array1<Complex<f64>>, mel_filters: &Array2<f64
 pub fn norm_mel(mel_spec: &Array2<f64>) -> Array2<f64> {
     let mmax = mel_spec.fold(f64::NEG_INFINITY, |acc, x| acc.max(*x));
     let mmax = mmax - 8.0;
-    let clamped: Array2<f64> = mel_spec.mapv(|x| (x.max(mmax) + 4.0) / 4.0).mapv(|x| x);
-
-    clamped
+    mel_spec.mapv(|x| (x.max(mmax) + 4.0) / 4.0)
 }
 
 /// Vector-variant of norm_mel.
@@ -701,13 +780,14 @@ pub fn interleave_frames(
 
     let num_filters = frames[0].shape()[0];
 
-    // Ensure an even number of frames by padding with a zeroed frame if necessary
+    // Calculate the combined width along Axis(1) of all frames.
+    let raw_width: usize = frames.iter().map(|frame| frame.shape()[1]).sum();
+
+    // Ensure an even number of columns by padding with a zeroed column if necessary.
     // *important* mel spectrograms must have even number of columns, otherwise
     // whisper model will give random results.
-    let odd_padding = usize::from(min_width > 0 && frames.len() % 2 == 1);
-
-    // Calculate the combined width along Axis(1) of all frames
-    let combined_width = frames.iter().map(|frame| frame.shape()[1]).sum::<usize>() + odd_padding;
+    let odd_padding = usize::from(min_width > 0 && raw_width % 2 == 1);
+    let combined_width = raw_width + odd_padding;
 
     // Zero columns appended after the frames to reach `min_width`
     let padding = min_width.saturating_sub(combined_width);
@@ -865,6 +945,16 @@ pub(crate) fn norm_mel_in_place_f64(mel_spec: &mut [f64]) {
 
 /// Downmix interleaved PCM channels to mono by averaging each sample frame.
 pub fn downmix_interleaved(samples: &[f32], channels: usize) -> Result<Vec<f32>, BatchLogMelError> {
+    let mut out = Vec::new();
+    downmix_interleaved_into(samples, channels, &mut out)?;
+    Ok(out)
+}
+
+fn downmix_interleaved_into(
+    samples: &[f32],
+    channels: usize,
+    out: &mut Vec<f32>,
+) -> Result<(), BatchLogMelError> {
     if channels == 0 {
         return Err(BatchLogMelError::InvalidConfig(
             "channels must be greater than zero",
@@ -875,15 +965,20 @@ pub fn downmix_interleaved(samples: &[f32], channels: usize) -> Result<Vec<f32>,
             "sample count must be divisible by channels",
         ));
     }
+    out.clear();
     if channels == 1 {
-        return Ok(samples.to_vec());
+        out.extend_from_slice(samples);
+        return Ok(());
     }
 
     let scale = 1.0 / channels as f32;
-    Ok(samples
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() * scale)
-        .collect())
+    out.reserve(samples.len() / channels);
+    out.extend(
+        samples
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().sum::<f32>() * scale),
+    );
+    Ok(())
 }
 
 fn validate_batch_config(config: &BatchLogMelConfig) -> Result<(), BatchLogMelError> {
@@ -906,6 +1001,23 @@ fn validate_batch_config(config: &BatchLogMelConfig) -> Result<(), BatchLogMelEr
     }
     if config.n_mels == 0 {
         return Err(BatchLogMelError::InvalidConfig("n_mels must be > 0"));
+    }
+    let nyquist = config.sample_rate as f64 / 2.0;
+    if !config.f_min.is_finite() || config.f_min < 0.0 || config.f_min >= nyquist {
+        return Err(BatchLogMelError::InvalidConfig(
+            "f_min must be finite and in [0, sample_rate / 2)",
+        ));
+    }
+    let f_max = config.f_max.unwrap_or(nyquist);
+    if !f_max.is_finite() || f_max <= config.f_min || f_max > nyquist {
+        return Err(BatchLogMelError::InvalidConfig(
+            "f_max must be finite and in (f_min, sample_rate / 2]",
+        ));
+    }
+    if !config.preemphasis.is_finite() {
+        return Err(BatchLogMelError::InvalidConfig(
+            "preemphasis must be finite",
+        ));
     }
     if !config.log_zero_guard.is_finite() || config.log_zero_guard <= 0.0 {
         return Err(BatchLogMelError::InvalidConfig(
@@ -945,10 +1057,14 @@ fn prepare_padded_waveform(
 
 fn centered_hann_window_f32(n_fft: usize, win_length: usize) -> Vec<f32> {
     let mut window = vec![0.0_f32; n_fft];
-    if win_length <= 1 {
+    if win_length == 0 {
         return window;
     }
     let offset = (n_fft - win_length) / 2;
+    if win_length == 1 {
+        window[offset] = 1.0;
+        return window;
+    }
     for i in 0..win_length {
         let phase = (2.0 * PI_F32 * i as f32) / (win_length as f32 - 1.0);
         window[offset + i] = 0.5 - (0.5 * phase.cos());
@@ -956,57 +1072,52 @@ fn centered_hann_window_f32(n_fft: usize, win_length: usize) -> Vec<f32> {
     window
 }
 
-/// Mel rows processed together in the variance pass. Each row keeps its own
-/// sequential sum, so the grouping adds instruction-level parallelism without
-/// a change to the result.
-const NORMALIZE_ROW_GROUP: usize = 8;
-
-/// `mel_sums` holds the sum of the valid frames of each row, accumulated in
-/// frame order.
+/// `mel_sums` holds the `f64` sum of the valid frames of each row.
+/// Accumulating mean and variance in `f64` over each contiguous row avoids
+/// floating-point drift on long utterances and keeps memory access sequential.
 fn normalize_per_feature(
     features: &mut [f32],
-    mel_sums: &[f32],
+    mel_sums: &[f64],
     valid_frames: usize,
     padded_frames: usize,
 ) {
     if valid_frames == 0 {
         return;
     }
-    let count = valid_frames as f32;
+    let count = valid_frames as f64;
     let denom = (count - 1.0).max(1.0);
-    let group_len = NORMALIZE_ROW_GROUP * padded_frames;
-    for (rows, sums) in features
-        .chunks_mut(group_len)
-        .zip(mel_sums.chunks(NORMALIZE_ROW_GROUP))
-    {
-        let mut mean = [0.0_f32; NORMALIZE_ROW_GROUP];
-        for (mean, sum) in mean.iter_mut().zip(sums) {
-            *mean = sum / count;
+
+    for (row, &sum) in features.chunks_mut(padded_frames).zip(mel_sums) {
+        let valid = &mut row[..valid_frames];
+        let mean_f64 = sum / count;
+        let mean = mean_f64 as f32;
+
+        // Four-way unrolled f64 sum hides FP add latency while keeping sequential cache access.
+        let mut v0 = 0.0_f64;
+        let mut v1 = 0.0_f64;
+        let mut v2 = 0.0_f64;
+        let mut v3 = 0.0_f64;
+        let mut chunks = valid.chunks_exact(4);
+        for chunk in &mut chunks {
+            let d0 = chunk[0] as f64 - mean_f64;
+            let d1 = chunk[1] as f64 - mean_f64;
+            let d2 = chunk[2] as f64 - mean_f64;
+            let d3 = chunk[3] as f64 - mean_f64;
+            v0 += d0 * d0;
+            v1 += d1 * d1;
+            v2 += d2 * d2;
+            v3 += d3 * d3;
+        }
+        let mut variance = (v0 + v1) + (v2 + v3);
+        for &value in chunks.remainder() {
+            let d = value as f64 - mean_f64;
+            variance += d * d;
         }
 
-        let mut variance = [0.0_f32; NORMALIZE_ROW_GROUP];
-        if sums.len() == NORMALIZE_ROW_GROUP {
-            for frame_idx in 0..valid_frames {
-                for row_idx in 0..NORMALIZE_ROW_GROUP {
-                    let centered = rows[(row_idx * padded_frames) + frame_idx] - mean[row_idx];
-                    variance[row_idx] += centered * centered;
-                }
-            }
-        } else {
-            for row_idx in 0..sums.len() {
-                let row = &rows[row_idx * padded_frames..][..valid_frames];
-                for value in row {
-                    let centered = *value - mean[row_idx];
-                    variance[row_idx] += centered * centered;
-                }
-            }
-        }
-
-        for (row_idx, row) in rows.chunks_mut(padded_frames).enumerate() {
-            let std = (variance[row_idx] / denom).sqrt() + 1e-5;
-            for value in row[..valid_frames].iter_mut() {
-                *value = (*value - mean[row_idx]) / std;
-            }
+        let std = (variance / denom).sqrt() as f32 + 1e-5_f32;
+        let inv_std = 1.0_f32 / std;
+        for value in valid.iter_mut() {
+            *value = (*value - mean) * inv_std;
         }
     }
 }
@@ -1464,10 +1575,18 @@ mod tests {
                 "case {case}: {config:?} len {len}"
             );
             for (idx, (got, want)) in got.data.iter().zip(&want).enumerate() {
-                assert!(
-                    same_f32(*got, *want),
-                    "case {case} value {idx}: {got} vs {want}, {config:?} len {len}"
-                );
+                if config.normalize_per_feature {
+                    let tol = 1e-5_f32 * (1.0 + want.abs());
+                    assert!(
+                        (got - want).abs() <= tol || (got.is_nan() && want.is_nan()),
+                        "case {case} value {idx}: {got} vs {want} (tol {tol}), {config:?} len {len}"
+                    );
+                } else {
+                    assert!(
+                        same_f32(*got, *want),
+                        "case {case} value {idx}: {got} vs {want}, {config:?} len {len}"
+                    );
+                }
             }
         }
     }
@@ -1510,7 +1629,7 @@ mod tests {
         }
     }
 
-    /// The 0.4.1 `interleave_frames`.
+    /// Reference `interleave_frames` enforcing even total column count when `min_width > 0`.
     fn reference_interleave_frames(
         frames: &[Array2<f64>],
         major_column_order: bool,
@@ -1518,7 +1637,8 @@ mod tests {
     ) -> Vec<f32> {
         let num_filters = frames[0].shape()[0];
         let mut frames = frames.to_vec();
-        if min_width > 0 && frames.len() % 2 == 1 {
+        let raw_width: usize = frames.iter().map(|frame| frame.shape()[1]).sum();
+        if min_width > 0 && raw_width % 2 == 1 {
             frames.push(Array2::zeros((num_filters, 1)));
         }
         let combined_width: usize = frames.iter().map(|frame| frame.shape()[1]).sum();
@@ -1623,16 +1743,21 @@ mod tests {
         }
 
         if config.normalize_per_feature && valid_frames > 0 {
+            let count = valid_frames as f64;
+            let denom = (count - 1.0).max(1.0);
             for row in features.chunks_mut(padded_frames) {
                 let valid = &row[..valid_frames];
-                let mean = valid.iter().sum::<f32>() / valid_frames as f32;
-                let denom = (valid_frames as f32 - 1.0).max(1.0);
+                let mean_f64 = valid.iter().map(|&v| v as f64).sum::<f64>() / count;
                 let variance = valid
                     .iter()
-                    .map(|value| (*value - mean) * (*value - mean))
-                    .sum::<f32>()
+                    .map(|&v| {
+                        let d = v as f64 - mean_f64;
+                        d * d
+                    })
+                    .sum::<f64>()
                     / denom;
-                let std = variance.sqrt() + 1e-5;
+                let mean = mean_f64 as f32;
+                let std = variance.sqrt() as f32 + 1e-5;
                 for value in row[..valid_frames].iter_mut() {
                     *value = (*value - mean) / std;
                 }
@@ -1695,11 +1820,25 @@ mod tests {
                 let want = reference_batch_log_mel(config, samples);
                 assert_eq!(got.rows, config.n_mels);
                 assert_eq!(got.data.len(), got.rows * got.cols);
-                assert_eq!(
-                    got.data, want,
-                    "n_fft {} n_mels {} center {} pad_to {} len {len}",
-                    config.n_fft, config.n_mels, config.center, config.pad_to
-                );
+                if config.normalize_per_feature {
+                    for (idx, (&g, &w)) in got.data.iter().zip(&want).enumerate() {
+                        let tol = 1e-5_f32 * (1.0 + w.abs());
+                        assert!(
+                            (g - w).abs() <= tol,
+                            "n_fft {} n_mels {} center {} pad_to {} len {len} idx {idx}: {g} vs {w}",
+                            config.n_fft,
+                            config.n_mels,
+                            config.center,
+                            config.pad_to
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        got.data, want,
+                        "n_fft {} n_mels {} center {} pad_to {} len {len}",
+                        config.n_fft, config.n_mels, config.center, config.pad_to
+                    );
+                }
             }
         }
     }
@@ -1781,5 +1920,53 @@ mod tests {
             ]
         );
         assert_eq!(interleave_frames(&frames, false, 0).len(), 12);
+    }
+
+    #[test]
+    fn interleave_frames_enforces_even_total_columns_for_multi_column_frames() {
+        let one_even = vec![Array2::from_elem((2, 6), 1.0_f64)];
+        assert_eq!(interleave_frames(&one_even, false, 2).len(), 2 * 6);
+
+        let two_odd_total = vec![
+            Array2::from_elem((2, 2), 1.0_f64),
+            Array2::from_elem((2, 1), 2.0_f64),
+        ];
+        assert_eq!(interleave_frames(&two_odd_total, false, 2).len(), 2 * 4);
+    }
+
+    #[test]
+    fn batch_config_validation_and_win_length_one() {
+        assert!(BatchLogMelSpectrogram::new(BatchLogMelConfig {
+            f_min: -1.0,
+            ..BatchLogMelConfig::default()
+        })
+        .is_err());
+        assert!(BatchLogMelSpectrogram::new(BatchLogMelConfig {
+            f_min: 4000.0,
+            f_max: Some(3000.0),
+            ..BatchLogMelConfig::default()
+        })
+        .is_err());
+        assert!(BatchLogMelSpectrogram::new(BatchLogMelConfig {
+            preemphasis: f32::NAN,
+            ..BatchLogMelConfig::default()
+        })
+        .is_err());
+
+        let win = centered_hann_window_f32(8, 1);
+        assert_eq!(win, vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn interleaved_with_scratch_matches_mono() {
+        let frontend = BatchLogMelSpectrogram::new(BatchLogMelConfig::default()).unwrap();
+        let mut scratch = frontend.scratch();
+        let mono: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.02).sin()).collect();
+        let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, s]).collect();
+        let want = frontend.compute(&mono).unwrap();
+        let got = frontend
+            .compute_interleaved_with_scratch(&stereo, 2, &mut scratch)
+            .unwrap();
+        assert_eq!(got, want);
     }
 }

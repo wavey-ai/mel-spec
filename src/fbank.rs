@@ -12,8 +12,9 @@
 //! - `preemphasis`: 0.97
 //! - `remove_dc_offset`: true
 
-use ndarray::{Array2, ArrayView1};
+use ndarray::Array2;
 use realfft::{RealFftPlanner, RealToComplex};
+use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -80,6 +81,17 @@ impl FbankConfig {
     }
 }
 
+/// Reusable working buffers for [`Fbank::compute_with_scratch`].
+#[derive(Default)]
+pub struct FbankScratch {
+    fft_input: Vec<f64>,
+    spectrum: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+    power_spectra: Vec<f64>,
+    mel_energies: Vec<f64>,
+    cmn_means: Vec<f64>,
+}
+
 /// Kaldi-compatible filterbank feature extractor.
 pub struct Fbank {
     config: FbankConfig,
@@ -96,16 +108,21 @@ impl Fbank {
 
         // Povey window: like hamming but goes to zero at edges
         // Formula: pow(0.5 - 0.5*cos(2*PI*i/(N-1)), 0.85)
-        let window: Vec<f64> = (0..frame_len)
-            .map(|i| {
-                let a = 2.0 * PI * i as f64 / (frame_len - 1) as f64;
-                (0.5 - 0.5 * a.cos()).powf(0.85)
-            })
-            .collect();
+        let window: Vec<f64> = if frame_len <= 1 {
+            vec![1.0; frame_len]
+        } else {
+            (0..frame_len)
+                .map(|i| {
+                    let a = 2.0 * PI * i as f64 / (frame_len - 1) as f64;
+                    (0.5 - 0.5 * a.cos()).powf(0.85)
+                })
+                .collect()
+        };
 
-        // Mel filterbank
-        let high_freq = if config.high_freq == 0.0 {
-            config.sample_rate / 2.0
+        // Mel filterbank: Kaldi interprets high_freq <= 0 as nyquist + high_freq.
+        let nyquist = config.sample_rate / 2.0;
+        let high_freq = if config.high_freq <= 0.0 {
+            nyquist + config.high_freq
         } else {
             config.high_freq
         };
@@ -130,6 +147,28 @@ impl Fbank {
         }
     }
 
+    /// Allocates reusable scratch buffers sized for this extractor.
+    pub fn scratch(&self) -> FbankScratch {
+        let mut scratch = FbankScratch::default();
+        self.fit_scratch(&mut scratch);
+        scratch
+    }
+
+    fn fit_scratch(&self, scratch: &mut FbankScratch) {
+        let fft_size = self.config.fft_size();
+        let spectrum_len = fft_size / 2 + 1;
+        scratch.fft_input.resize(fft_size, 0.0);
+        scratch.spectrum.resize(spectrum_len, Complex::new(0.0, 0.0));
+        scratch
+            .fft_scratch
+            .resize(self.fft.get_scratch_len(), Complex::new(0.0, 0.0));
+        scratch.power_spectra.resize(spectrum_len * FRAME_LANES, 0.0);
+        scratch
+            .mel_energies
+            .resize(self.config.num_mel_bins * FRAME_LANES, 0.0);
+        scratch.cmn_means.resize(self.config.num_mel_bins, 0.0);
+    }
+
     /// Extract filterbank features from audio samples.
     ///
     /// # Arguments
@@ -138,12 +177,18 @@ impl Fbank {
     /// # Returns
     /// * `Array2<f32>` - Filterbank features with shape (num_frames, num_mel_bins)
     pub fn compute(&self, samples: &[f32]) -> Array2<f32> {
+        let mut scratch = self.scratch();
+        self.compute_with_scratch(samples, &mut scratch)
+    }
+
+    /// Extract filterbank features reusing pre-allocated scratch buffers.
+    pub fn compute_with_scratch(&self, samples: &[f32], scratch: &mut FbankScratch) -> Array2<f32> {
         let frame_len = self.config.frame_length_samples();
         let frame_shift = self.config.frame_shift_samples();
         let num_mel_bins = self.config.num_mel_bins;
         let preemph = self.config.preemphasis;
 
-        if samples.len() < frame_len {
+        if frame_len == 0 || frame_shift == 0 || samples.len() < frame_len {
             return Array2::zeros((0, num_mel_bins));
         }
 
@@ -153,14 +198,7 @@ impl Fbank {
         }
         let mut features = vec![0.0f32; num_frames * num_mel_bins];
 
-        let mut fft_input = self.fft.make_input_vec();
-        let mut spectrum = self.fft.make_output_vec();
-        let mut scratch_buf = self.fft.make_scratch_vec();
-        let mut frame_buf = vec![0.0f64; frame_len];
-        // Power spectra and mel energies of FRAME_LANES frames, interleaved
-        // by bin and by mel, for the batched projection.
-        let mut power_spectra = vec![0.0f64; spectrum.len() * FRAME_LANES];
-        let mut mel_energies = vec![0.0f64; num_mel_bins * FRAME_LANES];
+        self.fit_scratch(scratch);
 
         // Kaldi uses FLT_EPSILON (f32::EPSILON ≈ 1.19e-7) as minimum to avoid log(0)
         let floor = if self.config.energy_floor > 0.0 {
@@ -174,42 +212,50 @@ impl Fbank {
         {
             for lane in 0..group_features.len() / num_mel_bins {
                 let start = ((group_idx * FRAME_LANES) + lane) * frame_shift;
-                let end = start + frame_len;
+                let frame_slice = &samples[start..start + frame_len];
 
-                // Copy frame and subtract mean (DC removal)
-                let frame_slice = &samples[start..end];
+                // Compute DC mean
                 let mean: f64 =
                     frame_slice.iter().map(|&x| x as f64).sum::<f64>() / frame_len as f64;
-                for (i, &sample) in frame_slice.iter().enumerate() {
-                    frame_buf[i] = sample as f64 - mean;
-                }
 
-                // Apply preemphasis: y[n] = x[n] - preemph * x[n-1]
+                // Fuse DC removal, Kaldi edge-replicated preemphasis, and windowing into one pass.
                 if preemph > 0.0 {
-                    // Process in reverse to avoid overwriting
-                    for i in (1..frame_len).rev() {
-                        frame_buf[i] -= preemph * frame_buf[i - 1];
+                    let first = frame_slice[0] as f64 - mean;
+                    scratch.fft_input[0] = (first - preemph * first) * self.window[0];
+                    let mut prev = first;
+                    for ((input, &sample), &weight) in scratch.fft_input[1..frame_len]
+                        .iter_mut()
+                        .zip(&frame_slice[1..])
+                        .zip(&self.window[1..])
+                    {
+                        let centered = sample as f64 - mean;
+                        *input = (centered - preemph * prev) * weight;
+                        prev = centered;
                     }
-                    // First sample: use sample from before this frame if available
-                    if start > 0 {
-                        frame_buf[0] -= preemph * (samples[start - 1] as f64 - mean);
+                } else {
+                    for ((input, &sample), &weight) in scratch.fft_input[..frame_len]
+                        .iter_mut()
+                        .zip(frame_slice)
+                        .zip(&self.window)
+                    {
+                        *input = (sample as f64 - mean) * weight;
                     }
                 }
-
-                // Apply window and zero-pad to FFT size
-                for ((input, sample), weight) in
-                    fft_input.iter_mut().zip(&frame_buf).zip(&self.window)
-                {
-                    *input = sample * weight;
-                }
-                fft_input[frame_len..].fill(0.0);
+                scratch.fft_input[frame_len..].fill(0.0);
 
                 // FFT (only positive frequencies)
                 self.fft
-                    .process_with_scratch(&mut fft_input, &mut spectrum, &mut scratch_buf)
+                    .process_with_scratch(
+                        &mut scratch.fft_input,
+                        &mut scratch.spectrum,
+                        &mut scratch.fft_scratch,
+                    )
                     .expect("buffers are sized for the FFT plan");
 
-                let lanes = power_spectra.chunks_exact_mut(FRAME_LANES).zip(&spectrum);
+                let lanes = scratch
+                    .power_spectra
+                    .chunks_exact_mut(FRAME_LANES)
+                    .zip(&scratch.spectrum);
                 if self.config.use_power {
                     for (frames, c) in lanes {
                         frames[lane] = c.norm_sqr();
@@ -223,12 +269,12 @@ impl Fbank {
 
             // Lanes past the last frame hold stale spectra and are not read.
             self.sparse_mel_filters
-                .project_frames_f64::<FRAME_LANES>(&power_spectra, &mut mel_energies);
+                .project_frames_f64::<FRAME_LANES>(&scratch.power_spectra, &mut scratch.mel_energies);
             for (lane, frame_features) in group_features.chunks_exact_mut(num_mel_bins).enumerate()
             {
                 for (feature, energies) in frame_features
                     .iter_mut()
-                    .zip(mel_energies.chunks_exact(FRAME_LANES))
+                    .zip(scratch.mel_energies.chunks_exact(FRAME_LANES))
                 {
                     // Apply energy floor and log
                     let mut mel_energy = energies[lane].max(floor);
@@ -240,29 +286,21 @@ impl Fbank {
             }
         }
 
-        // CMN: subtract mean across time for each frequency bin
-        // This matches kaldi's CMN: features - np.mean(features, axis=0)
-        // The sums run row by row, which keeps the frame order of each
-        // column sum and reads the features contiguously.
+        // CMN: subtract mean across time for each frequency bin, accumulated in f64
+        // to avoid rounding drift on long utterances.
         if self.config.apply_cmn && num_frames > 0 {
-            let mut means = vec![0.0f32; num_mel_bins];
-            if num_mel_bins == 1 {
-                // A single column is contiguous, and ndarray sums contiguous
-                // data with an unrolled fold. This keeps that summation order.
-                means[0] = ArrayView1::from(&features[..]).mean().unwrap_or(0.0);
-            } else {
-                for frame_features in features.chunks_exact(num_mel_bins) {
-                    for (sum, feature) in means.iter_mut().zip(frame_features) {
-                        *sum += feature;
-                    }
-                }
-                for mean in means.iter_mut() {
-                    *mean /= num_frames as f32;
+            scratch.cmn_means.fill(0.0);
+            for frame_features in features.chunks_exact(num_mel_bins) {
+                for (sum, &feature) in scratch.cmn_means.iter_mut().zip(frame_features) {
+                    *sum += feature as f64;
                 }
             }
+            for mean in scratch.cmn_means.iter_mut() {
+                *mean /= num_frames as f64;
+            }
             for frame_features in features.chunks_exact_mut(num_mel_bins) {
-                for (feature, mean) in frame_features.iter_mut().zip(&means) {
-                    *feature -= mean;
+                for (feature, &mean) in frame_features.iter_mut().zip(&scratch.cmn_means) {
+                    *feature -= mean as f32;
                 }
             }
         }
@@ -284,8 +322,9 @@ impl Fbank {
 
 /// Create Kaldi-style mel filterbank.
 ///
-/// Uses Kaldi mel scale: mel = 1127 * ln(1 + hz/700)
-/// Filters are NOT area-normalized (matching kaldi default).
+/// Uses Kaldi mel scale: `mel = 1127 * ln(1 + hz/700)` with triangular weights
+/// computed linearly in Mel space (matching `kaldi_native_fbank` / torchaudio).
+/// Filters are NOT area-normalized (matching Kaldi default).
 fn kaldi_mel_filterbank(
     sample_rate: f64,
     fft_size: usize,
@@ -294,6 +333,11 @@ fn kaldi_mel_filterbank(
     high_freq: f64,
 ) -> Array2<f64> {
     let num_fft_bins = fft_size / 2 + 1;
+    let active_fft_bins = fft_size / 2;
+
+    if num_mel_bins == 0 || fft_size == 0 || high_freq <= low_freq || low_freq < 0.0 {
+        return Array2::zeros((num_mel_bins, num_fft_bins));
+    }
 
     let mel_low = hz_to_mel(low_freq);
     let mel_high = hz_to_mel(high_freq);
@@ -303,32 +347,32 @@ fn kaldi_mel_filterbank(
         .map(|i| mel_low + (mel_high - mel_low) * i as f64 / (num_mel_bins + 1) as f64)
         .collect();
 
-    // Convert mel points back to Hz
-    let hz_points: Vec<f64> = mel_points.iter().map(|&m| mel_to_hz(m)).collect();
+    // Precompute mel frequency of each positive FFT bin (excluding Nyquist, matching Kaldi).
+    let bin_width = sample_rate / fft_size as f64;
+    let bin_mels: Vec<f64> = (0..active_fft_bins)
+        .map(|freq_idx| hz_to_mel(freq_idx as f64 * bin_width))
+        .collect();
 
-    // Build triangular filters using continuous frequency values
-    // Each FFT bin corresponds to a frequency: bin_freq = bin_idx * sample_rate / fft_size
     let mut filters = Array2::zeros((num_mel_bins, num_fft_bins));
 
     for mel_idx in 0..num_mel_bins {
-        let left_hz = hz_points[mel_idx];
-        let center_hz = hz_points[mel_idx + 1];
-        let right_hz = hz_points[mel_idx + 2];
+        let left_mel = mel_points[mel_idx];
+        let center_mel = mel_points[mel_idx + 1];
+        let right_mel = mel_points[mel_idx + 2];
 
-        // Skip degenerate filters
-        if center_hz <= left_hz || right_hz <= center_hz {
+        if center_mel <= left_mel || right_mel <= center_mel {
             continue;
         }
 
-        for freq_idx in 0..num_fft_bins {
-            let freq_hz = freq_idx as f64 * sample_rate / fft_size as f64;
+        let inv_up = 1.0 / (center_mel - left_mel);
+        let inv_down = 1.0 / (right_mel - center_mel);
 
-            if freq_hz > left_hz && freq_hz <= center_hz {
-                // Rising edge
-                filters[[mel_idx, freq_idx]] = (freq_hz - left_hz) / (center_hz - left_hz);
-            } else if freq_hz > center_hz && freq_hz < right_hz {
-                // Falling edge
-                filters[[mel_idx, freq_idx]] = (right_hz - freq_hz) / (right_hz - center_hz);
+        for (freq_idx, &mel) in bin_mels.iter().enumerate() {
+            let up_slope = (mel - left_mel) * inv_up;
+            let down_slope = (right_mel - mel) * inv_down;
+            let weight = up_slope.min(down_slope);
+            if weight > 0.0 {
+                filters[[mel_idx, freq_idx]] = weight;
             }
         }
     }
@@ -344,6 +388,7 @@ fn hz_to_mel(hz: f64) -> f64 {
 
 /// Convert Mel to Hz scale (Kaldi formula).
 /// hz = 700 * (exp(mel/1127) - 1)
+#[cfg(test)]
 fn mel_to_hz(mel: f64) -> f64 {
     700.0 * ((mel / 1127.0).exp() - 1.0)
 }
@@ -494,9 +539,7 @@ mod tests {
                 for i in (1..frame_len).rev() {
                     buf[i] -= config.preemphasis * buf[i - 1];
                 }
-                if start > 0 {
-                    buf[0] -= config.preemphasis * (samples[start - 1] as f64 - mean);
-                }
+                buf[0] -= config.preemphasis * buf[0];
             }
             let mut input = fft.make_input_vec();
             for i in 0..frame_len {
@@ -523,7 +566,13 @@ mod tests {
         }
         if config.apply_cmn {
             for mel_idx in 0..config.num_mel_bins {
-                let mean = features.column(mel_idx).mean().unwrap();
+                let mean = features
+                    .column(mel_idx)
+                    .iter()
+                    .map(|&v| v as f64)
+                    .sum::<f64>()
+                    / num_frames as f64;
+                let mean = mean as f32;
                 features
                     .column_mut(mel_idx)
                     .mapv_inplace(|value| value - mean);
@@ -663,8 +712,8 @@ mod tests {
             golden_t.shape()[0]
         );
 
-        // Compute differences (informational)
-        let num_check = computed.shape()[0].min(50);
+        // Compute differences across all frames against kaldi_native_fbank golden.
+        let num_check = computed.shape()[0];
         let mut max_diff = 0.0f32;
         let mut sum_diff = 0.0f32;
         let mut count = 0;
@@ -679,25 +728,29 @@ mod tests {
         }
 
         let avg_diff = sum_diff / count as f32;
-        eprintln!("Max difference: {:.4}", max_diff);
-        eprintln!("Avg difference: {:.4}", avg_diff);
+        eprintln!("Max difference: {:.6}", max_diff);
+        eprintln!("Avg difference: {:.6}", avg_diff);
 
         // Log first frame comparison for debugging
         eprintln!("\nFirst frame comparison (computed vs golden):");
         for mel_idx in 0..5 {
             eprintln!(
-                "  mel[{}]: {:.4} vs {:.4}",
+                "  mel[{}]: {:.5} vs {:.5}",
                 mel_idx,
                 computed[[0, mel_idx]],
                 golden_t[[0, mel_idx]]
             );
         }
 
-        // NOTE: This implementation differs from kaldi_native_fbank.
-        // The test passes as long as we produce valid output with correct shape.
-        // For exact kaldi compatibility, use TorchScript-traced fbank.
-        eprintln!("\nNote: This is an approximation of kaldi fbank.");
-        eprintln!("For exact kaldi compatibility, use TorchScript-traced fbank model.");
+        // Verify close parity with kaldi_native_fbank (remaining ~1e-3 peaks are f64 vs f32 near FLT_EPSILON).
+        assert!(
+            max_diff < 2.5e-3,
+            "Max difference vs kaldi_native_fbank too large: {max_diff}"
+        );
+        assert!(
+            avg_diff < 5e-5,
+            "Avg difference vs kaldi_native_fbank too large: {avg_diff}"
+        );
 
         // Verify we produce finite, reasonable values
         let all_finite = computed.iter().all(|&x| x.is_finite());
@@ -706,6 +759,23 @@ mod tests {
         // Verify some variation in output (not all zeros or constant)
         let variance: f32 = computed.iter().map(|&x| x * x).sum::<f32>() / computed.len() as f32;
         assert!(variance > 0.1, "Output variance too low: {}", variance);
+    }
+
+    #[test]
+    fn fbank_with_scratch_matches_compute_and_handles_negative_high_freq() {
+        let config = FbankConfig {
+            high_freq: -400.0,
+            ..FbankConfig::default()
+        };
+        let fbank = Fbank::new(config);
+        let samples = (0..4_800)
+            .map(|i| (i as f32 * 0.04).sin() * 0.5)
+            .collect::<Vec<_>>();
+        let mut scratch = fbank.scratch();
+        let got = fbank.compute_with_scratch(&samples, &mut scratch);
+        let want = fbank.compute(&samples);
+        assert_eq!(got, want);
+        assert!(got.iter().all(|v| v.is_finite()));
     }
 
     #[test]

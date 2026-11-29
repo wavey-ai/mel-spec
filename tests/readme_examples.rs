@@ -15,6 +15,13 @@ fn readme_quick_start_cpu_mel_pipeline_runs() {
 
     assert!(!mel_frames.is_empty());
     assert_eq!(mel_frames[0].len(), 80);
+
+    let frontend = CpuMelSpectrogram::new(400, 160, 16_000.0, 80);
+    let mut scratch = frontend.scratch();
+    let (flat_mels, num_frames) =
+        frontend.compute_mel_spectrogram_flat_with_scratch(&samples, &mut scratch);
+    assert_eq!(num_frames, mel_frames.len());
+    assert_eq!(flat_mels.len(), num_frames * 80);
 }
 
 #[test]
@@ -24,7 +31,10 @@ fn readme_fbank_example_runs() {
     let fbank = Fbank::new(config);
 
     let features = fbank.compute(&samples);
+    let mut scratch = fbank.scratch();
+    let scratch_features = fbank.compute_with_scratch(&samples, &mut scratch);
 
+    assert_eq!(features, scratch_features);
     assert_eq!(features.ncols(), 80);
     assert!(features.nrows() > 0);
 }

@@ -1,4 +1,5 @@
-use crate::stft::{frame_windows, hann_window};
+use crate::mel::SparseMelFilterbank;
+use crate::stft::hann_window;
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
@@ -25,10 +26,14 @@ impl fmt::Display for CudaError {
 impl std::error::Error for CudaError {}
 
 pub struct CudaMelSpectrogram {
-    d_filters: *mut c_void,
-    d_mel_out: *mut c_void,
+    d_window: ffi::DeviceBuf,
+    d_bands: ffi::DeviceBuf,
+    d_weights: ffi::DeviceBuf,
+    d_samples: ffi::DeviceBuf,
+    d_samples_cap: usize,
+    d_mel_out: ffi::DeviceBuf,
+    h_mel_out: ffi::PinnedHostBuf<f32>,
     fft_size: usize,
-    h_mel_out: *mut f64,
     hop_size: usize,
     max_frames_per_batch: usize,
     n_mels: usize,
@@ -49,31 +54,66 @@ impl CudaMelSpectrogram {
         }
 
         let max_frames_per_batch = max_frames_per_batch(fft_size, n_mels);
-        let plan = ffi::CudaPlan::new_batch(fft_size, max_frames_per_batch)?;
+        let plan = ffi::CudaPlan::new(fft_size, max_frames_per_batch)?;
 
-        let filters = crate::mel::mel(sampling_rate, fft_size, n_mels, None, None, false, true)
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        let filter_bytes = size_bytes::<f64>(filters.len());
-        let d_filters = ffi::alloc_device(filter_bytes)?;
+        let window = hann_window(fft_size);
+        let window_bytes = size_bytes::<f64>(window.len());
+        let d_window = ffi::DeviceBuf::alloc(window_bytes)?;
         ffi::memcpy_h2d_async(
-            d_filters,
-            filters.as_ptr() as *const c_void,
-            filter_bytes,
+            d_window.as_mut_ptr(),
+            window.as_ptr() as *const c_void,
+            window_bytes,
+            plan.stream(),
+        )?;
+
+        let sparse =
+            SparseMelFilterbank::from_mel(sampling_rate, fft_size, n_mels, None, None, false, true);
+        let bands: Vec<ffi::GpuMelBand> = sparse
+            .gpu_bands()
+            .into_iter()
+            .map(|(start_bin, offset, len)| ffi::GpuMelBand {
+                start_bin: start_bin as i32,
+                offset: offset as i32,
+                len: len as i32,
+            })
+            .collect();
+        let band_bytes = size_bytes::<ffi::GpuMelBand>(bands.len());
+        let d_bands = ffi::DeviceBuf::alloc(band_bytes)?;
+        ffi::memcpy_h2d_async(
+            d_bands.as_mut_ptr(),
+            bands.as_ptr() as *const c_void,
+            band_bytes,
+            plan.stream(),
+        )?;
+
+        let weights = sparse.band_weights_f64();
+        let weights_slice: &[f64] = if weights.is_empty() { &[0.0] } else { weights };
+        let weight_bytes = size_bytes::<f64>(weights_slice.len());
+        let d_weights = ffi::DeviceBuf::alloc(weight_bytes)?;
+        ffi::memcpy_h2d_async(
+            d_weights.as_mut_ptr(),
+            weights_slice.as_ptr() as *const c_void,
+            weight_bytes,
             plan.stream(),
         )?;
         ffi::stream_sync(plan.stream())?;
 
-        let mel_output_bytes = size_bytes::<f64>(max_frames_per_batch * n_mels);
-        let d_mel_out = ffi::alloc_device(mel_output_bytes)?;
-        let h_mel_out = ffi::alloc_host(mel_output_bytes)? as *mut f64;
+        let init_samples = (max_frames_per_batch - 1) * hop_size + fft_size;
+        let d_samples = ffi::DeviceBuf::alloc(size_bytes::<f32>(init_samples))?;
+
+        let mel_output_bytes = size_bytes::<f32>(max_frames_per_batch * n_mels);
+        let d_mel_out = ffi::DeviceBuf::alloc(mel_output_bytes)?;
+        let h_mel_out = ffi::PinnedHostBuf::<f32>::alloc(max_frames_per_batch * n_mels)?;
 
         Ok(Self {
-            d_filters,
+            d_window,
+            d_bands,
+            d_weights,
+            d_samples,
+            d_samples_cap: init_samples,
             d_mel_out,
-            fft_size,
             h_mel_out,
+            fft_size,
             hop_size,
             max_frames_per_batch,
             n_mels,
@@ -86,71 +126,109 @@ impl CudaMelSpectrogram {
     }
 
     pub fn compute_mel_spectrogram(&mut self, samples: &[f32]) -> Result<Vec<Vec<f32>>, CudaError> {
-        let window = hann_window(self.fft_size);
-        let frames = frame_windows(samples, self.fft_size, self.hop_size, &window);
-        if frames.is_empty() {
+        let (flat, total_frames) = self.compute_mel_spectrogram_flat(samples)?;
+        if total_frames == 0 {
             return Ok(Vec::new());
         }
-
-        let mut output = Vec::with_capacity(frames.len());
-        for batch in frames.chunks(self.max_frames_per_batch) {
-            output.extend(self.compute_batch(batch)?);
-        }
-
-        Ok(output)
+        Ok(flat
+            .chunks_exact(self.n_mels)
+            .map(|row| row.to_vec())
+            .collect())
     }
 
-    fn compute_batch(&mut self, batch: &[Vec<f64>]) -> Result<Vec<Vec<f32>>, CudaError> {
-        let frames = batch.len();
-        let windowed_samples = batch
-            .iter()
-            .flat_map(|frame| frame.iter().copied())
-            .collect::<Vec<_>>();
+    /// Computes normalized Whisper mel spectrograms into a single contiguous
+    /// `[num_frames * n_mels]` buffer (frame-major), avoiding per-frame allocations.
+    pub fn compute_mel_spectrogram_flat(
+        &mut self,
+        samples: &[f32],
+    ) -> Result<(Vec<f32>, usize), CudaError> {
+        if samples.len() < self.fft_size {
+            return Ok((Vec::new(), 0));
+        }
 
-        self.plan.fft_device(&windowed_samples, frames)?;
+        let total_frames = (samples.len() - self.fft_size) / self.hop_size + 1;
+        let mut output = Vec::with_capacity(total_frames * self.n_mels);
+        let mut frame_start = 0usize;
 
-        ffi::launch_mel(
-            self.plan.device_ptr(),
-            self.d_mel_out as *mut f64,
-            self.d_filters as *const f64,
+        while frame_start < total_frames {
+            let batch_frames = self.max_frames_per_batch.min(total_frames - frame_start);
+            let sample_start = frame_start * self.hop_size;
+            let sample_end = sample_start + (batch_frames - 1) * self.hop_size + self.fft_size;
+            self.compute_batch_into(
+                &samples[sample_start..sample_end],
+                batch_frames,
+                &mut output,
+            )?;
+            frame_start += batch_frames;
+        }
+
+        Ok((output, total_frames))
+    }
+
+    fn compute_batch_into(
+        &mut self,
+        batch_samples: &[f32],
+        frames: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), CudaError> {
+        if batch_samples.len() > self.d_samples_cap {
+            self.d_samples = ffi::DeviceBuf::alloc(size_bytes::<f32>(batch_samples.len()))?;
+            self.d_samples_cap = batch_samples.len();
+        }
+
+        let sample_bytes = size_bytes::<f32>(batch_samples.len());
+        ffi::memcpy_h2d_async(
+            self.d_samples.as_mut_ptr(),
+            batch_samples.as_ptr() as *const c_void,
+            sample_bytes,
+            self.plan.stream(),
+        )?;
+
+        ffi::launch_window_frames(
+            self.d_samples.as_ptr() as *const f32,
+            self.d_window.as_ptr() as *const f64,
+            self.plan.input_device_ptr(),
+            frames,
+            self.fft_size,
+            self.hop_size,
+            self.plan.stream(),
+        )?;
+
+        self.plan.exec_d2z(frames)?;
+
+        ffi::launch_sparse_mel_norm(
+            self.plan.output_device_ptr(),
+            self.d_mel_out.as_mut_ptr() as *mut f32,
+            self.d_bands.as_ptr() as *const ffi::GpuMelBand,
+            self.d_weights.as_ptr() as *const f64,
             frames,
             self.fft_size,
             self.n_mels,
             self.plan.stream(),
         )?;
 
-        let mel_output_bytes = size_bytes::<f64>(frames * self.n_mels);
+        let mel_count = frames * self.n_mels;
+        let mel_output_bytes = size_bytes::<f32>(mel_count);
         ffi::memcpy_d2h_async(
-            self.h_mel_out as *mut c_void,
-            self.d_mel_out as *const c_void,
+            self.h_mel_out.as_mut_ptr() as *mut c_void,
+            self.d_mel_out.as_ptr(),
             mel_output_bytes,
             self.plan.stream(),
         )?;
         ffi::stream_sync(self.plan.stream())?;
 
-        let host_mels = unsafe { slice::from_raw_parts(self.h_mel_out, frames * self.n_mels) };
-        let mut output = Vec::with_capacity(frames);
-        for frame in host_mels.chunks(self.n_mels) {
-            let row = frame.iter().map(|value| *value as f32).collect::<Vec<_>>();
-            output.push(crate::mel::norm_mel_vec(&row));
-        }
+        let host_mels = unsafe { slice::from_raw_parts(self.h_mel_out.as_ptr(), mel_count) };
+        out.extend_from_slice(host_mels);
 
-        Ok(output)
-    }
-}
-
-impl Drop for CudaMelSpectrogram {
-    fn drop(&mut self) {
-        ffi::free_device(self.d_filters);
-        ffi::free_device(self.d_mel_out);
-        ffi::free_host(self.h_mel_out as *mut c_void);
+        Ok(())
     }
 }
 
 fn max_frames_per_batch(fft_size: usize, n_mels: usize) -> usize {
-    let fft_frame_bytes = size_bytes::<ffi::CufftDoubleComplex>(fft_size);
-    let mel_frame_bytes = size_bytes::<f64>(n_mels);
-    let bytes_per_frame = fft_frame_bytes + mel_frame_bytes;
+    let fft_in_bytes = size_bytes::<f64>(fft_size);
+    let fft_out_bytes = size_bytes::<ffi::CufftDoubleComplex>(fft_size / 2 + 1);
+    let mel_frame_bytes = size_bytes::<f32>(n_mels);
+    let bytes_per_frame = fft_in_bytes + fft_out_bytes + mel_frame_bytes;
     ((TARGET_BATCH_BYTES / bytes_per_frame).max(1) as usize).min(8192)
 }
 
@@ -159,16 +237,15 @@ fn size_bytes<T>(len: usize) -> u64 {
 }
 
 mod ffi {
-    use super::{c_void, ptr, CudaError};
+    use super::{c_void, ptr, size_of, CudaError};
 
     const CUDA_SUCCESS: i32 = 0;
     const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
     const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUDA_HOST_ALLOC_DEFAULT: u32 = 0;
 
-    pub const CUFFT_FORWARD: i32 = -1;
     const CUFFT_SUCCESS: i32 = 0;
-    const CUFFT_Z2Z: i32 = 0x69;
+    const CUFFT_D2Z: i32 = 0x6a;
 
     type CudaErrorCode = i32;
     type CufftResult = i32;
@@ -180,6 +257,14 @@ mod ffi {
     pub struct CufftDoubleComplex {
         pub x: f64,
         pub y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GpuMelBand {
+        pub start_bin: i32,
+        pub offset: i32,
+        pub len: i32,
     }
 
     unsafe extern "C" {
@@ -201,17 +286,27 @@ mod ffi {
         fn cufftPlan1d(plan: *mut CufftHandle, nx: i32, fft_type: i32, batch: i32) -> CufftResult;
         fn cufftDestroy(plan: CufftHandle) -> CufftResult;
         fn cufftSetStream(plan: CufftHandle, stream: CudaStream) -> CufftResult;
-        fn cufftExecZ2Z(
+        fn cufftExecD2Z(
             plan: CufftHandle,
-            input: *mut CufftDoubleComplex,
+            input: *mut f64,
             output: *mut CufftDoubleComplex,
-            direction: i32,
         ) -> CufftResult;
 
-        fn launch_mel_kernel(
-            fft: *const CufftDoubleComplex,
+        fn launch_window_frames_kernel(
+            samples: *const f32,
+            window: *const f64,
             out: *mut f64,
-            filters: *const f64,
+            frames: i32,
+            fft_size: i32,
+            hop_size: i32,
+            stream: CudaStream,
+        ) -> CudaErrorCode;
+
+        fn launch_sparse_mel_norm_kernel(
+            fft: *const CufftDoubleComplex,
+            out: *mut f32,
+            bands: *const GpuMelBand,
+            weights: *const f64,
             frames: i32,
             fft_size: i32,
             n_mels: i32,
@@ -219,200 +314,221 @@ mod ffi {
         ) -> CudaErrorCode;
     }
 
-    pub struct CudaPlan {
-        batch: usize,
-        d_buf: *mut CufftDoubleComplex,
-        fft_size: usize,
-        h_buf: *mut CufftDoubleComplex,
-        plan: CufftHandle,
-        stream: CudaStream,
+    /// RAII guard for device memory allocated with `cudaMalloc`.
+    pub struct DeviceBuf {
+        ptr: *mut c_void,
     }
 
-    impl CudaPlan {
-        pub fn new_batch(fft_size: usize, batch: usize) -> Result<Self, CudaError> {
-            let mut plan: CufftHandle = 0;
+    impl DeviceBuf {
+        pub fn alloc(size: u64) -> Result<Self, CudaError> {
+            let mut ptr: *mut c_void = ptr::null_mut();
+            let alloc_size = (size as usize).max(1);
+            let result = unsafe { cudaMalloc(&mut ptr as *mut *mut c_void, alloc_size) };
+            if result != CUDA_SUCCESS {
+                return Err(CudaError::Runtime("cudaMalloc failed".into()));
+            }
+            Ok(Self { ptr })
+        }
+
+        pub fn as_ptr(&self) -> *const c_void {
+            self.ptr as *const c_void
+        }
+
+        pub fn as_mut_ptr(&self) -> *mut c_void {
+            self.ptr
+        }
+    }
+
+    impl Drop for DeviceBuf {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    let _ = cudaFree(self.ptr);
+                }
+            }
+        }
+    }
+
+    /// RAII guard for pinned host memory allocated with `cudaHostAlloc`.
+    pub struct PinnedHostBuf<T> {
+        ptr: *mut T,
+    }
+
+    impl<T> PinnedHostBuf<T> {
+        pub fn alloc(len: usize) -> Result<Self, CudaError> {
+            let mut ptr: *mut c_void = ptr::null_mut();
+            let bytes = (len * size_of::<T>()).max(1);
+            let result = unsafe {
+                cudaHostAlloc(&mut ptr as *mut *mut c_void, bytes, CUDA_HOST_ALLOC_DEFAULT)
+            };
+            if result != CUDA_SUCCESS {
+                return Err(CudaError::Runtime("cudaHostAlloc failed".into()));
+            }
+            Ok(Self {
+                ptr: ptr as *mut T,
+            })
+        }
+
+        pub fn as_ptr(&self) -> *const T {
+            self.ptr as *const T
+        }
+
+        pub fn as_mut_ptr(&self) -> *mut T {
+            self.ptr
+        }
+    }
+
+    impl<T> Drop for PinnedHostBuf<T> {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    let _ = cudaFreeHost(self.ptr as *mut c_void);
+                }
+            }
+        }
+    }
+
+    struct CufftPlanGuard {
+        handle: CufftHandle,
+    }
+
+    impl CufftPlanGuard {
+        fn new_d2z(fft_size: usize, batch: usize, stream: CudaStream) -> Result<Self, CudaError> {
+            let mut handle: CufftHandle = 0;
             let plan_result = unsafe {
                 cufftPlan1d(
-                    &mut plan as *mut CufftHandle,
+                    &mut handle as *mut CufftHandle,
                     fft_size as i32,
-                    CUFFT_Z2Z,
+                    CUFFT_D2Z,
                     batch as i32,
                 )
             };
             if plan_result != CUFFT_SUCCESS {
                 return Err(CudaError::Unavailable("cufftPlan1d failed"));
             }
-
-            let mut stream: CudaStream = ptr::null_mut();
-            let stream_result = unsafe { cudaStreamCreate(&mut stream as *mut CudaStream) };
-            if stream_result != CUDA_SUCCESS {
-                unsafe {
-                    let _ = cufftDestroy(plan);
-                }
-                return Err(CudaError::Unavailable("cudaStreamCreate failed"));
-            }
-
-            let set_stream_result = unsafe { cufftSetStream(plan, stream) };
+            let set_stream_result = unsafe { cufftSetStream(handle, stream) };
             if set_stream_result != CUFFT_SUCCESS {
                 unsafe {
-                    let _ = cudaStreamDestroy(stream);
-                    let _ = cufftDestroy(plan);
+                    let _ = cufftDestroy(handle);
                 }
                 return Err(CudaError::Unavailable("cufftSetStream failed"));
             }
+            Ok(Self { handle })
+        }
+    }
 
-            let mut d_buf: *mut CufftDoubleComplex = ptr::null_mut();
-            let d_buf_result = unsafe {
-                cudaMalloc(
-                    &mut d_buf as *mut *mut CufftDoubleComplex as *mut *mut c_void,
-                    fft_size * batch * std::mem::size_of::<CufftDoubleComplex>(),
-                )
-            };
-            if d_buf_result != CUDA_SUCCESS {
-                unsafe {
-                    let _ = cudaStreamDestroy(stream);
-                    let _ = cufftDestroy(plan);
-                }
-                return Err(CudaError::Unavailable("cudaMalloc failed"));
+    impl Drop for CufftPlanGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = cufftDestroy(self.handle);
             }
+        }
+    }
 
-            let mut h_buf: *mut CufftDoubleComplex = ptr::null_mut();
-            let h_buf_result = unsafe {
-                cudaHostAlloc(
-                    &mut h_buf as *mut *mut CufftDoubleComplex as *mut *mut c_void,
-                    fft_size * batch * std::mem::size_of::<CufftDoubleComplex>(),
-                    CUDA_HOST_ALLOC_DEFAULT,
-                )
-            };
-            if h_buf_result != CUDA_SUCCESS {
-                unsafe {
-                    let _ = cudaFree(d_buf as *mut c_void);
-                    let _ = cudaStreamDestroy(stream);
-                    let _ = cufftDestroy(plan);
-                }
-                return Err(CudaError::Unavailable("cudaHostAlloc failed"));
+    struct CudaStreamGuard {
+        stream: CudaStream,
+    }
+
+    impl CudaStreamGuard {
+        fn new() -> Result<Self, CudaError> {
+            let mut stream: CudaStream = ptr::null_mut();
+            let result = unsafe { cudaStreamCreate(&mut stream as *mut CudaStream) };
+            if result != CUDA_SUCCESS {
+                return Err(CudaError::Unavailable("cudaStreamCreate failed"));
             }
+            Ok(Self { stream })
+        }
+
+        fn raw(&self) -> CudaStream {
+            self.stream
+        }
+    }
+
+    impl Drop for CudaStreamGuard {
+        fn drop(&mut self) {
+            if !self.stream.is_null() {
+                unsafe {
+                    let _ = cudaStreamSynchronize(self.stream);
+                    let _ = cudaStreamDestroy(self.stream);
+                }
+            }
+        }
+    }
+
+    pub struct CudaPlan {
+        max_batch: usize,
+        fft_size: usize,
+        // Drop order is declaration order: plans and device buffers drop before `stream`.
+        tail_plan: Option<(usize, CufftPlanGuard)>,
+        full_plan: CufftPlanGuard,
+        d_out: DeviceBuf,
+        d_in: DeviceBuf,
+        stream: CudaStreamGuard,
+    }
+
+    impl CudaPlan {
+        pub fn new(fft_size: usize, max_batch: usize) -> Result<Self, CudaError> {
+            let stream = CudaStreamGuard::new()?;
+            let full_plan = CufftPlanGuard::new_d2z(fft_size, max_batch, stream.raw())?;
+            let d_in = DeviceBuf::alloc((fft_size * max_batch * size_of::<f64>()) as u64)?;
+            let fft_bins = fft_size / 2 + 1;
+            let d_out = DeviceBuf::alloc(
+                (fft_bins * max_batch * size_of::<CufftDoubleComplex>()) as u64,
+            )?;
 
             Ok(Self {
-                batch,
-                d_buf,
+                max_batch,
                 fft_size,
-                h_buf,
-                plan,
+                tail_plan: None,
+                full_plan,
+                d_out,
+                d_in,
                 stream,
             })
         }
 
         pub fn stream(&self) -> CudaStream {
-            self.stream
+            self.stream.raw()
         }
 
-        pub fn device_ptr(&self) -> *const c_void {
-            self.d_buf as *const c_void
+        pub fn input_device_ptr(&self) -> *mut f64 {
+            self.d_in.as_mut_ptr() as *mut f64
         }
 
-        pub fn fft_device(
-            &mut self,
-            windowed_samples: &[f64],
-            frames: usize,
-        ) -> Result<(), CudaError> {
-            if frames == 0 || frames > self.batch {
+        pub fn output_device_ptr(&self) -> *const CufftDoubleComplex {
+            self.d_out.as_ptr() as *const CufftDoubleComplex
+        }
+
+        /// Executes D2Z FFT for exactly `frames` frames (avoiding executing unused
+        /// batch slots on short clips or tail batches).
+        pub fn exec_d2z(&mut self, frames: usize) -> Result<(), CudaError> {
+            if frames == 0 || frames > self.max_batch {
                 return Err(CudaError::Runtime("invalid batch size".into()));
             }
-            if windowed_samples.len() != frames * self.fft_size {
-                return Err(CudaError::Runtime("input length mismatch".into()));
-            }
 
-            let host_slice =
-                unsafe { std::slice::from_raw_parts_mut(self.h_buf, self.fft_size * self.batch) };
-            for (i, chunk) in windowed_samples.chunks(self.fft_size).enumerate() {
-                let offset = i * self.fft_size;
-                for (j, &value) in chunk.iter().enumerate() {
-                    host_slice[offset + j].x = value;
-                    host_slice[offset + j].y = 0.0;
+            let handle = if frames == self.max_batch {
+                self.full_plan.handle
+            } else {
+                let needs_new = !matches!(&self.tail_plan, Some((cached, _)) if *cached == frames);
+                if needs_new {
+                    let plan = CufftPlanGuard::new_d2z(self.fft_size, frames, self.stream.raw())?;
+                    self.tail_plan = Some((frames, plan));
                 }
-            }
-            if frames < self.batch {
-                for idx in (frames * self.fft_size)..(self.batch * self.fft_size) {
-                    host_slice[idx].x = 0.0;
-                    host_slice[idx].y = 0.0;
-                }
-            }
+                self.tail_plan.as_ref().expect("tail plan created").1.handle
+            };
 
-            let byte_len = self.fft_size * self.batch * std::mem::size_of::<CufftDoubleComplex>();
-            let copy_result = unsafe {
-                cudaMemcpyAsync(
-                    self.d_buf as *mut c_void,
-                    host_slice.as_ptr() as *const c_void,
-                    byte_len,
-                    CUDA_MEMCPY_HOST_TO_DEVICE,
-                    self.stream,
+            let exec_result = unsafe {
+                cufftExecD2Z(
+                    handle,
+                    self.d_in.as_mut_ptr() as *mut f64,
+                    self.d_out.as_mut_ptr() as *mut CufftDoubleComplex,
                 )
             };
-            if copy_result != CUDA_SUCCESS {
-                return Err(CudaError::Runtime("cudaMemcpy H2D failed".into()));
-            }
-
-            let exec_result =
-                unsafe { cufftExecZ2Z(self.plan, self.d_buf, self.d_buf, CUFFT_FORWARD) };
             if exec_result != CUFFT_SUCCESS {
-                return Err(CudaError::Runtime("cufftExecZ2Z failed".into()));
+                return Err(CudaError::Runtime("cufftExecD2Z failed".into()));
             }
 
             Ok(())
-        }
-    }
-
-    impl Drop for CudaPlan {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = cufftDestroy(self.plan);
-                let _ = cudaFree(self.d_buf as *mut c_void);
-                let _ = cudaFreeHost(self.h_buf as *mut c_void);
-                let _ = cudaStreamDestroy(self.stream);
-            }
-        }
-    }
-
-    pub fn alloc_device(size: u64) -> Result<*mut c_void, CudaError> {
-        let mut ptr: *mut c_void = ptr::null_mut();
-        let result = unsafe { cudaMalloc(&mut ptr as *mut *mut c_void, size as usize) };
-        if result != CUDA_SUCCESS {
-            return Err(CudaError::Runtime("cudaMalloc failed".into()));
-        }
-        Ok(ptr)
-    }
-
-    pub fn alloc_host(size: u64) -> Result<*mut c_void, CudaError> {
-        let mut ptr: *mut c_void = ptr::null_mut();
-        let result = unsafe {
-            cudaHostAlloc(
-                &mut ptr as *mut *mut c_void,
-                size as usize,
-                CUDA_HOST_ALLOC_DEFAULT,
-            )
-        };
-        if result != CUDA_SUCCESS {
-            return Err(CudaError::Runtime("cudaHostAlloc failed".into()));
-        }
-        Ok(ptr)
-    }
-
-    pub fn free_device(ptr: *mut c_void) {
-        if ptr.is_null() {
-            return;
-        }
-        unsafe {
-            let _ = cudaFree(ptr);
-        }
-    }
-
-    pub fn free_host(ptr: *mut c_void) {
-        if ptr.is_null() {
-            return;
-        }
-        unsafe {
-            let _ = cudaFreeHost(ptr);
         }
     }
 
@@ -452,20 +568,51 @@ mod ffi {
         Ok(())
     }
 
-    pub fn launch_mel(
-        fft: *const c_void,
+    pub fn launch_window_frames(
+        samples: *const f32,
+        window: *const f64,
         out: *mut f64,
-        filters: *const f64,
+        frames: usize,
+        fft_size: usize,
+        hop_size: usize,
+        stream: CudaStream,
+    ) -> Result<(), CudaError> {
+        let result = unsafe {
+            launch_window_frames_kernel(
+                samples,
+                window,
+                out,
+                frames as i32,
+                fft_size as i32,
+                hop_size as i32,
+                stream,
+            )
+        };
+        if result != CUDA_SUCCESS {
+            return Err(CudaError::Runtime(
+                "launch_window_frames_kernel failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_sparse_mel_norm(
+        fft: *const CufftDoubleComplex,
+        out: *mut f32,
+        bands: *const GpuMelBand,
+        weights: *const f64,
         frames: usize,
         fft_size: usize,
         n_mels: usize,
         stream: CudaStream,
     ) -> Result<(), CudaError> {
         let result = unsafe {
-            launch_mel_kernel(
-                fft as *const CufftDoubleComplex,
+            launch_sparse_mel_norm_kernel(
+                fft,
                 out,
-                filters,
+                bands,
+                weights,
                 frames as i32,
                 fft_size as i32,
                 n_mels as i32,
@@ -473,7 +620,9 @@ mod ffi {
             )
         };
         if result != CUDA_SUCCESS {
-            return Err(CudaError::Runtime("launch_mel_kernel failed".into()));
+            return Err(CudaError::Runtime(
+                "launch_sparse_mel_norm_kernel failed".into(),
+            ));
         }
         Ok(())
     }
@@ -538,10 +687,10 @@ mod tests {
 
         let mean_delta = sum_delta / count as f32;
         assert!(
-            max_delta < 0.08,
+            max_delta < 1e-4,
             "max delta too large: {max_delta}, mean delta: {mean_delta}"
         );
-        assert!(mean_delta < 0.01, "mean delta too large: {mean_delta}");
+        assert!(mean_delta < 1e-5, "mean delta too large: {mean_delta}");
     }
 
     #[test]

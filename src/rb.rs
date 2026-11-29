@@ -11,7 +11,6 @@ use std::collections::VecDeque;
 
 pub struct RingBuffer {
     accumulated_samples: Vec<f32>,
-    #[cfg(not(feature = "rtrb"))]
     capacity: usize,
 
     #[cfg(feature = "rtrb")]
@@ -43,7 +42,6 @@ impl RingBuffer {
         Self {
             config: config.clone(),
             accumulated_samples: Vec::with_capacity(hop_size),
-            #[cfg(not(feature = "rtrb"))]
             capacity,
             #[cfg(feature = "rtrb")]
             producer,
@@ -59,8 +57,43 @@ impl RingBuffer {
     pub fn add_frame(&mut self, samples: &[f32]) {
         #[cfg(feature = "rtrb")]
         {
-            for &s in samples {
-                self.push_sample(s);
+            if samples.is_empty() {
+                return;
+            }
+            let samples = if samples.len() >= self.capacity {
+                let occupied = self.consumer.slots();
+                if occupied > 0 {
+                    if let Ok(chunk) = self.consumer.read_chunk(occupied) {
+                        chunk.commit_all();
+                    }
+                }
+                &samples[samples.len() - self.capacity..]
+            } else {
+                let free = self.producer.slots();
+                let overflow = samples.len().saturating_sub(free);
+                if overflow > 0 {
+                    if let Ok(chunk) = self.consumer.read_chunk(overflow) {
+                        chunk.commit_all();
+                    }
+                }
+                samples
+            };
+
+            if let Ok(mut chunk) = self.producer.write_chunk_uninit(samples.len()) {
+                let (first, second) = chunk.as_mut_slices();
+                let split = first.len();
+                for (dst, &src) in first.iter_mut().zip(&samples[..split]) {
+                    dst.write(src);
+                }
+                for (dst, &src) in second.iter_mut().zip(&samples[split..]) {
+                    dst.write(src);
+                }
+                // SAFETY: Every slot in both slices was initialized above.
+                unsafe { chunk.commit_all() };
+            } else {
+                for &s in samples {
+                    self.push_sample(s);
+                }
             }
         }
         #[cfg(not(feature = "rtrb"))]

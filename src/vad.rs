@@ -174,43 +174,43 @@ impl VoiceActivityDetector {
 
     /// Add Mel spectrogram - should be a single frame.
     pub fn add(&mut self, frame: &Array2<f64>) -> Option<bool> {
-        self.add_activity(frame).map(|activity| activity.active)
+        let min_x = self.settings.min_x;
+        let _frame_index = self.push_frame(frame);
+        if self.mel_buffer.len() < min_x {
+            return None;
+        }
+        if self.column_cache_valid {
+            // Smoothed column 0 looks at window [0..=4] of the raw mask.
+            let end = 5.min(self.column_cache.len());
+            if end == 0 {
+                return Some(false);
+            }
+            let count_true = self.column_cache[..end]
+                .iter()
+                .filter(|&&active| active)
+                .count();
+            return Some(count_true * 2 >= end);
+        }
+        classify_window(&self.mel_buffer, &self.settings, &mut self.scratch);
+        Some(self.scratch.smoothed.first().copied().unwrap_or(false))
     }
 
     /// Add a single Mel spectrogram frame and return the activity decision with
     /// its STFT frame index and optional timestamps.
+    ///
+    /// Note: `frame_index` and `timestamps` correspond to the frame just added
+    /// (the newest frame in the `min_x`-frame lookahead window).
     pub fn add_activity(&mut self, frame: &Array2<f64>) -> Option<VoiceActivity> {
-        let frame_index = self.frame_index;
-        self.frame_index = self.frame_index.wrapping_add(1);
-
+        let frame_index = self.push_frame(frame);
         let min_x = self.settings.min_x;
-        if min_x > 0 {
-            let removed_oldest = self.mel_buffer.len() == min_x;
-            if removed_oldest {
-                // Reuse the storage of the oldest frame for the new frame.
-                let mut oldest = self.mel_buffer.remove(0);
-                if oldest.dim() == frame.dim() {
-                    oldest.assign(frame);
-                } else {
-                    oldest = frame.as_standard_layout().into_owned();
-                }
-                self.mel_buffer.push(oldest);
-            } else {
-                self.mel_buffer
-                    .push(frame.as_standard_layout().into_owned());
-            }
-            self.update_column_cache(removed_oldest);
-        }
         if self.mel_buffer.len() < min_x {
             return None;
         }
 
         // check if we are at cutable frame position
         if self.column_cache_valid {
-            self.scratch.raw.clear();
-            self.scratch.raw.extend_from_slice(&self.column_cache);
             smooth_mask(
-                &self.scratch.raw,
+                &self.column_cache,
                 4,
                 &mut self.scratch.prefix_true,
                 &mut self.scratch.smoothed,
@@ -239,6 +239,31 @@ impl VoiceActivityDetector {
                 .timing
                 .map(|timing| timing.timestamps_for_frame(frame_index)),
         })
+    }
+
+    fn push_frame(&mut self, frame: &Array2<f64>) -> usize {
+        let frame_index = self.frame_index;
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let min_x = self.settings.min_x;
+        if min_x > 0 {
+            let removed_oldest = self.mel_buffer.len() == min_x;
+            if removed_oldest {
+                // Reuse the storage of the oldest frame for the new frame.
+                let mut oldest = self.mel_buffer.remove(0);
+                if oldest.dim() == frame.dim() {
+                    oldest.assign(frame);
+                } else {
+                    oldest = frame.as_standard_layout().into_owned();
+                }
+                self.mel_buffer.push(oldest);
+            } else {
+                self.mel_buffer
+                    .push(frame.as_standard_layout().into_owned());
+            }
+            self.update_column_cache(removed_oldest);
+        }
+        frame_index
     }
 
     /// Updates `column_cache` after the newest frame was appended and, if
@@ -274,32 +299,24 @@ impl VoiceActivityDetector {
 
     /// Raw classification of the single-column frames `start..start + 3`.
     fn classify_triple(&self, start: usize) -> bool {
-        const COLUMNS: [ColumnSource; 3] = [
-            ColumnSource {
-                frame_index: 0,
-                local_x: 0,
-            },
-            ColumnSource {
-                frame_index: 1,
-                local_x: 0,
-            },
-            ColumnSource {
-                frame_index: 2,
-                local_x: 0,
-            },
-        ];
         let frames = &self.mel_buffer[start..start + 3];
-        let mut active = [false];
-        classify_columns_across_frames(
-            frames,
-            &COLUMNS,
-            frames[0].nrows(),
+        classify_single_column_triple(
+            frame_data(&frames[0]),
+            frame_data(&frames[1]),
+            frame_data(&frames[2]),
             self.settings.min_mel,
             self.settings.min_y,
-            self.settings.min_energy * self.settings.min_energy,
-            &mut active,
-        );
-        active[0]
+            min_energy_sq(self.settings.min_energy),
+        )
+    }
+}
+
+#[inline]
+fn min_energy_sq(min_energy: f64) -> f64 {
+    if min_energy <= 0.0 {
+        0.0
+    } else {
+        min_energy * min_energy
     }
 }
 
@@ -308,6 +325,9 @@ fn sample_to_ms(sample: usize, sampling_rate: f64) -> usize {
 }
 
 pub fn vad_on(edge_info: &EdgeInfo, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
     let intersected_columns = &edge_info.intersected_columns;
 
     if intersected_columns.is_empty() {
@@ -315,6 +335,9 @@ pub fn vad_on(edge_info: &EdgeInfo, n: usize) -> bool {
     }
 
     let mut contiguous_count = 1;
+    if contiguous_count >= n {
+        return true;
+    }
     let mut prev_index = intersected_columns[0];
 
     for &index in &intersected_columns[1..] {
@@ -393,7 +416,7 @@ fn classify_window(frames: &[Array2<f64>], settings: &DetectionSettings, scratch
     }
 
     scratch.raw.resize(width - 2, false);
-    let min_energy_sq = settings.min_energy * settings.min_energy;
+    let min_energy_sq = min_energy_sq(settings.min_energy);
 
     if frames.len() == 1 {
         let frame = &frames[0];
@@ -480,6 +503,56 @@ fn frame_data(frame: &Array2<f64>) -> &[f64] {
         .expect("VAD expects contiguous spectrogram frames")
 }
 
+/// Fast path for three contiguous single-column frames, reusing each row
+/// across consecutive Sobel 3x3 windows (3 loads per row instead of 8).
+fn classify_single_column_triple(
+    c0: &[f64],
+    c1: &[f64],
+    c2: &[f64],
+    min_mel: usize,
+    min_y: usize,
+    min_energy_sq: f64,
+) -> bool {
+    if min_y == 0 {
+        return true;
+    }
+    let height = c0.len();
+    let end_y = height.saturating_sub(2);
+    let start_y = min_mel.min(end_y);
+    if start_y >= end_y {
+        return false;
+    }
+
+    let mut tl = c0[start_y];
+    let mut tc = c1[start_y];
+    let mut tr = c2[start_y];
+    let mut ml = c0[start_y + 1];
+    let mut mc = c1[start_y + 1];
+    let mut mr = c2[start_y + 1];
+    let mut count = 0;
+
+    for y in start_y..end_y {
+        let bl = c0[y + 2];
+        let bc = c1[y + 2];
+        let br = c2[y + 2];
+
+        if sobel_gradient_sq([tl, tc, tr], [ml, mr], [bl, bc, br]) >= min_energy_sq {
+            count += 1;
+            if count >= min_y {
+                return true;
+            }
+        }
+
+        tl = ml;
+        tc = mc;
+        tr = mr;
+        ml = bl;
+        mc = bc;
+        mr = br;
+    }
+    false
+}
+
 fn classify_columns_in_frame(
     frame: &[f64],
     width: usize,
@@ -494,24 +567,28 @@ fn classify_columns_in_frame(
         return;
     }
 
-    let start_y = min_mel.min(height - 2);
+    let end_y = height - 2;
+    let start_y = min_mel.min(end_y);
+    if start_y >= end_y {
+        return;
+    }
 
     for (x, is_active) in output.iter_mut().enumerate() {
+        let row0 = start_y * width + x;
+        let row1 = row0 + width;
+        let mut tl = frame[row0];
+        let mut tc = frame[row0 + 1];
+        let mut tr = frame[row0 + 2];
+        let mut ml = frame[row1];
+        let mut mc = frame[row1 + 1];
+        let mut mr = frame[row1 + 2];
         let mut count = 0;
 
-        for y in start_y..(height - 2) {
-            let row0 = y * width;
-            let row1 = row0 + width;
-            let row2 = row1 + width;
-
-            let tl = frame[row0 + x];
-            let tc = frame[row0 + x + 1];
-            let tr = frame[row0 + x + 2];
-            let ml = frame[row1 + x];
-            let mr = frame[row1 + x + 2];
-            let bl = frame[row2 + x];
-            let bc = frame[row2 + x + 1];
-            let br = frame[row2 + x + 2];
+        let mut row2 = row1 + width;
+        for _ in start_y..end_y {
+            let bl = frame[row2];
+            let bc = frame[row2 + 1];
+            let br = frame[row2 + 2];
 
             if sobel_gradient_sq([tl, tc, tr], [ml, mr], [bl, bc, br]) >= min_energy_sq {
                 count += 1;
@@ -520,6 +597,14 @@ fn classify_columns_in_frame(
                     break;
                 }
             }
+
+            tl = ml;
+            tc = mc;
+            tr = mr;
+            ml = bl;
+            mc = bc;
+            mr = br;
+            row2 += width;
         }
     }
 }
@@ -649,7 +734,19 @@ pub fn as_image(
     let mut img_buffer = ImageBuffer::new(width as u32, height as u32);
 
     let max_val = array_view.fold(0.0, |acc: f64, &val| acc.max(val));
-    let scaled_image: Array2<u8> = array_view.mapv(|val| (val * (255.0 / max_val)) as u8);
+    let scale = if max_val > 0.0 && max_val.is_finite() {
+        255.0 / max_val
+    } else {
+        0.0
+    };
+    let scaled_image: Array2<u8> = array_view.mapv(|val| (val * scale).clamp(0.0, 255.0) as u8);
+
+    let mut non_intersected_mask = vec![false; width];
+    for &col in non_intersected_columns {
+        if col < width {
+            non_intersected_mask[col] = true;
+        }
+    }
 
     let tint_value = 200;
 
@@ -657,7 +754,7 @@ pub fn as_image(
         for (x, &val) in row.into_iter().enumerate() {
             let mut rgb_pixel = Rgb([val, val, val]);
 
-            if non_intersected_columns.contains(&x) {
+            if non_intersected_mask[x] {
                 if y < 10 {
                     // Set the pixel to be entirely green for the top 10 rows
                     let green_tint = Rgb([0, 255, 0]);
@@ -947,5 +1044,32 @@ mod tests {
                 "case {case}"
             );
         }
+    }
+
+    #[test]
+    fn vad_on_handles_small_n_and_single_column() {
+        let one = EdgeInfo::new(vec![], vec![5], HashSet::new());
+        assert!(vad_on(&one, 0));
+        assert!(vad_on(&one, 1));
+        assert!(!vad_on(&one, 2));
+
+        let empty = EdgeInfo::new(vec![0, 1], vec![], HashSet::new());
+        assert!(vad_on(&empty, 0));
+        assert!(!vad_on(&empty, 1));
+    }
+
+    #[test]
+    fn negative_min_energy_and_zero_image_do_not_fail() {
+        let frame = Array2::from_elem((8, 6), -1.0_f64);
+        let settings = DetectionSettings::new(-0.5, 1, 3, 0);
+        let info = vad_boundaries(std::slice::from_ref(&frame), &settings);
+        assert_eq!(info.intersected(), vec![0, 1, 2, 3]);
+
+        let img = as_image(
+            std::slice::from_ref(&frame),
+            &info.non_intersected(),
+            &HashSet::new(),
+        );
+        assert_eq!(img.dimensions(), (6, 8));
     }
 }

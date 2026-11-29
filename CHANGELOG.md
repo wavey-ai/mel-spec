@@ -1,3 +1,84 @@
+# Version 0.6.0
+
+* Bumped the crate as a minor release because Kaldi `Fbank` filterbank outputs
+  changed to match `kaldi_native_fbank` (Mel-linear triangular filters) and new
+  additive APIs were added. All existing public APIs remain compatible with
+  `0.5.0`.
+
+Accuracy & correctness:
+
+* **Kaldi `Fbank` parity (`src/fbank.rs`):** switched `kaldi_mel_filterbank`
+  from Hz-linear to Kaldi's Mel-linear triangular filters (excluding the Nyquist
+  bin), matching `kaldi_native_fbank` on the JFK sample to an average difference
+  of `7e-6` (down from `2.8e-3`, a ~400× reduction in mean error). Fixed
+  pre-emphasis to use Kaldi's edge replication, added Kaldi's negative
+  `high_freq` convention (`nyquist + high_freq`), guarded `frame_len <= 1`, and
+  accumulated CMN means in `f64`.
+* **`wgpu` Bluestein precision (`src/wgpu.rs`, `src/wgpu.wgsl`):** precomputed
+  the Bluestein chirp, kernel FFT, and radix-2 twiddles in `f64` using exact
+  modular phase reduction (`n^2 mod 2N`), cutting `wgpu` max error vs `f64` CPU
+  from the `0.08` tolerance down to `2.3e-5` (`fft_size = 512`) and `2.9e-5`
+  (`fft_size = 400`, `mean_delta <= 1e-6`). Added validation for zero
+  `hop_size` and `n_mels`.
+* **CUDA Nyquist parity & leak safety (`src/cuda.rs`, `src/cuda_kernels.cu`):**
+  aligned the CUDA mel kernel to drop the Nyquist bin (`fft_size / 2`) like CPU
+  and `wgpu`, switched to 64-bit indexing inside kernels, and wrapped CUDA
+  allocations and streams in RAII guards to prevent leaks on partial
+  initialization failure.
+* **`BatchLogMelSpectrogram` (`src/mel.rs`):** accumulated per-feature mean and
+  variance in `f64` to eliminate rounding drift on long utterances, fixed
+  `win_length == 1` Hann window generation (now `1.0` instead of all zeros), and
+  validated `f_min`, `f_max`, and `preemphasis` in `BatchLogMelSpectrogram::new`.
+* **`interleave_frames` (`src/mel.rs`):** checked total column parity instead of
+  chunk count parity when `min_width > 0` so multi-column frames always produce
+  an even width.
+* **`quant` (`src/quant.rs`):** checked `width < u16::MAX` before casting to
+  `u16` in `save_tga_8bit` (preventing silent wrap-around), fixed `0 * Inf = NaN`
+  in `quantize` on constant/silent and empty inputs, and fixed the no-copy fast
+  path in `chunk_frames_into_strides`.
+* **`vad` (`src/vad.rs`):** fixed `vad_on` returning `false` for `n == 1` with a
+  single intersected column, clamped negative `min_energy` before squaring, and
+  guarded `as_image` against division by zero on non-positive spectrograms.
+* **`stft` & `wasm` (`src/stft.rs`, `src/wasm.rs`):** validated `fft_size` and
+  `hop_size` in `Spectrogram::new` and `num_frames`, updated `Spectrogram`
+  framing documentation, and clamped `n_mels / 4` to at least `1` in
+  `SpeechToMel`.
+
+Performance & additive APIs:
+
+* **Release profile (`Cargo.toml`):** changed `[profile.release]` from
+  `opt-level = 'z'` to `opt-level = 3` (moving `opt-level = 'z'` to a dedicated
+  `[profile.wasm-release]` profile), unlocking LLVM loop vectorization and
+  unrolling for a **1.9×–3.3×** speedup across all CPU paths.
+* **Single-pass `wgpu` backend (`src/wgpu.rs`, `src/wgpu.wgsl`):** uploads raw
+  `&[f32]` samples directly to GPU, fuses windowing + shared-memory FFT/Bluestein
+  (with precomputed twiddles) + sparse mel projection + Whisper normalization
+  into one compute pass for `fft_size <= 1024`, caches reusable GPU buffers, and
+  adds `WgpuMelSpectrogram::compute_mel_spectrogram_flat`. On Apple M4 Metal
+  (300 s audio), `wgpu` is **7×–10× faster** than `0.5.0` and up to **1.8×
+  faster than CPU** for `fft_size = 512`.
+* **Upgraded CUDA backend (`src/cuda.rs`, `src/cuda_kernels.cu`):** switched
+  from `CUFFT_Z2Z` to real-input `CUFFT_D2Z`, moved framing/windowing to GPU
+  with raw `&[f32]` upload, added a fused sparse mel + Whisper normalization
+  kernel, eliminated wasted work on partial/short batches with a cached tail
+  plan, and added `CudaMelSpectrogram::compute_mel_spectrogram_flat`.
+* **Reusable CPU frontends & scratch APIs:**
+  - Added `CpuMelSpectrogram` and `CpuMelScratch` (`src/stft.rs`, re-exported in
+    `prelude`) to reuse FFT plans, Hann windows, and sparse filterbanks across
+    batch Whisper calls, with flat output (`compute_mel_spectrogram_flat*`).
+  - Added `FbankScratch` and `Fbank::compute_with_scratch` (`src/fbank.rs`), and
+    fused DC removal, pre-emphasis, and windowing into one pass.
+  - Added `BatchLogMelSpectrogram::compute_interleaved_with_scratch` and
+    `compute_flat_interleaved_with_scratch` (`src/mel.rs`), skipped multiplying
+    zero-padded window edges, and used contiguous `f64` variance accumulation
+    with reciprocal std multiplication.
+* **Hot-path cleanups:** removed single-frame `SparseMelFilterbank`
+  construction from `log_mel_spectrogram`, removed the redundant `.mapv` copy in
+  `norm_mel`, added a 3-slice sliding-row Sobel fast path and `O(W·H)`
+  `as_image` mask in `vad`, replaced `O(N²)` `drain` in `wasm::SpeechToMel` with
+  a read cursor, and switched `rtrb` `RingBuffer::add_frame` to bulk chunk
+  writes.
+
 # Version 0.5.0
 
 * Bumped the crate as a minor release because feature values change by FFT
