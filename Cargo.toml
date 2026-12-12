@@ -11,8 +11,8 @@ build = "build.rs"
 exclude = ["examples", "pkg", "doc", "testdata/*"]
 
 [dependencies]
-image = "0.24.6"
-ndarray = "0.16.1"
+image = "0.25.10"
+ndarray = "0.17.2"
 rustfft = { version = "6.2.0" }
 realfft = "3.5.0"
 bytemuck = { version = "1.22.0", features = ["derive"], optional = true }
@@ -26,7 +26,7 @@ ort = { version = "2.0.0-rc.9", optional = true }
 rtrb = { version = "0.3.2", optional = true }
 
 [dev-dependencies]
-ndarray-npy = "0.9.1"
+ndarray-npy = "0.11.0"
 soundkit = { version = "0.11.0" }
 
 [build-dependencies]
